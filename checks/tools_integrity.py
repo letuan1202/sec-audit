@@ -333,6 +333,7 @@ def _check_apps_and_cli_mac(fast: bool) -> list[Finding]:
                 adhoc_apps.append(f"{shorten_home(app)} (chữ ký ad-hoc, không có chứng chỉ Developer ID)")
 
     if bad_apps:
+        first_app = bad_apps[0].split(" — ", 1)[0]
         findings.append(Finding(
             id="tools.app_codesign",
             group=GROUP,
@@ -341,7 +342,8 @@ def _check_apps_and_cli_mac(fast: bool) -> list[Finding]:
             summary=f"Kiểm tra {checked} app: {len(bad_apps)} app lỗi chữ ký số, {len(adhoc_apps)} app ký ad-hoc.",
             details=limit_list(bad_apps + adhoc_apps, 25),
             why="App bị hỏng chữ ký số có thể là bản crack/đã bị chỉnh sửa mã thực thi sau khi ký — nguồn lây infostealer phổ biến nhất trên macOS.",
-            how_to_check="Chạy `codesign -dv --verbose=2 \"/Applications/<App>.app\"` để xem chi tiết; gỡ và tải lại từ trang chủ nếu không phải app tự build.",
+            how_to_check="Kiểm chi tiết chữ ký từng app bên dưới; gỡ và tải lại từ trang chủ nếu không phải app tự build hoặc game tự cập nhật.",
+            fix_cmds=[f'codesign -dv --verbose=2 "{first_app}"'],
         ))
     elif adhoc_apps:
         findings.append(Finding(
@@ -386,16 +388,19 @@ def _check_apps_win(fast: bool) -> list[Finding]:
 
     unsigned = [f"{r.get('Path')} ({r.get('Status')})" for r in rows if r.get("Status") != "Valid"]
     if unsigned:
-        return [Finding(
+        first_file = str(next((r.get("Path") for r in rows if r.get("Status") != "Valid" and r.get("Path")), "<đường_dẫn_file>"))
+        findings_out = [Finding(
             id="tools.win_signatures",
             group=GROUP,
             title="Tiến trình đang chạy KHÔNG có chữ ký số hợp lệ",
             severity="WARN",
             summary=f"Kiểm {len(rows)} tệp chạy ngoài C:\\Windows: có {len(unsigned)} tệp chưa ký hoặc sai chữ ký.",
             details=limit_list(unsigned, 25),
-            why="Phần mềm chính thống trên Windows hầu hết đều có chữ ký số Authenticode; file chưa ký chạy ngầm cần được xác minh kỹ.",
-            how_to_check="Kiểm tra file lạ bằng VirusTotal (upload hash SHA-256: `Get-FileHash <file>`) thay vì chỉ nhìn tên file.",
+            why="Phần mềm chính thống trên Windows hầu hết đều có chữ ký số Authenticode; file chưa ký chạy ngầm (ngoài app open-source/dev) cần được xác minh kỹ.",
+            how_to_check="Lấy mã hash SHA-256 bằng lệnh bên dưới và tra trên VirusTotal.",
+            fix_cmds=[f'Get-FileHash "{first_file}" -Algorithm SHA256'],
         )]
+        return findings_out
     return [Finding("tools.win_signatures", GROUP, "Chữ ký số tiến trình ngoài Windows", "OK", f"Toàn bộ {len(rows)} tệp thực thi ngoài Windows đều có chữ ký số hợp lệ.")]
 
 

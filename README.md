@@ -2,43 +2,41 @@
 
 Công cụ cá nhân thuần Python 3 (không cần `pip install`) để rà độ sạch phần mềm/tool đã cài và săn dấu hiệu bất thường (mã độc, backdoor, tunnel, extension nguy hiểm, lá chắn bị tắt).
 
-- **100% chỉ đọc (read-only):** không sửa/xoá hệ thống, không gọi mạng.
-- **Chống lộ bí mật:** không đọc nội dung private key (`~/.ssh/id_*`, `*.pem`, `*.key`), không truy cập Keychain / Windows Credential Manager, tự động che token/JWT/password trước khi in hoặc xuất tệp.
+- **100% chỉ đọc (read-only):** không tự sửa/xoá hệ thống, không gọi mạng.
+- **Chống lộ bí mật:** chặn đọc private key (`~/.ssh/id_*`, `*.pem`, `*.key`), không đọc Keychain / Credential Manager, tự che token/JWT/password trước khi hiển thị.
+- **Báo cáo gọn & tiện:** Terminal in tóm tắt ngắn gọn; chạy xong **tự xuất và tự mở báo cáo HTML** (có nút lọc theo mức độ, tìm kiếm, danh sách thu gọn và nút **Copy** lệnh xử lý gợi ý).
 
 ## Cách chạy
 
 ### macOS
 ```bash
+# Quét đầy đủ + tự mở báo cáo HTML trên trình duyệt:
 python3 ~/dev/sec-audit/sec_audit.py
-# Chế độ nhanh (bỏ qua codesign toàn bộ /Applications):
+
+# Quét nhanh (bỏ qua codesign toàn bộ /Applications):
 python3 ~/dev/sec-audit/sec_audit.py --fast
-# Xuất báo cáo HTML để mở bằng trình duyệt:
-python3 ~/dev/sec-audit/sec_audit.py --html /tmp/sec-report.html && open /tmp/sec-report.html
+
+# Không tự mở trình duyệt / in đầy đủ chi tiết ra Terminal:
+python3 ~/dev/sec-audit/sec_audit.py --no-open --verbose
 ```
 
-### Windows — KHÔNG cần cài Python (khuyên dùng)
-Chỉ cần copy 2 file `sec_audit.ps1` và `run_windows.bat` sang máy Windows (chạy được sẵn trên mọi Windows 10/11):
-- **Cách dễ nhất:** Bấm đúp `run_windows.bat` *(hoặc click chuột phải → **Run as administrator** để đọc đủ BitLocker, WMI và Defender Exclusions)* — tự quét và mở báo cáo `sec-report.html`.
-- **Hoặc chạy trực tiếp trong PowerShell:**
+### Windows
+- **Cách nhanh nhất:** Bấm đúp `run_windows.bat` *(hoặc click chuột phải → **Run as administrator** để đọc thêm BitLocker & Defender Exclusions)* — chạy xong tự mở báo cáo HTML.
+- **Hoặc chạy trong PowerShell:**
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\sec_audit.ps1 -HtmlPath .\sec-report.html -OpenReport
-# Quét nhanh (bỏ qua kiểm chữ ký số từng tiến trình):
-powershell -NoProfile -ExecutionPolicy Bypass -File .\sec_audit.ps1 -Fast
-# Chỉ chạy một vài nhóm:
-powershell -NoProfile -ExecutionPolicy Bypass -File .\sec_audit.ps1 -Only live,defenses
+python .\sec_audit.py
+# Quét nhanh:
+python .\sec_audit.py --fast
 ```
+*(Nếu máy chưa cài Python 3, chạy 1 dòng: `winget install -e --id Python.Python.3.12` rồi mở lại PowerShell.)*
 
-### Windows — Nếu đã cài sẵn Python
-```powershell
-python sec_audit.py --html .\sec-report.html
-Start-Process .\sec-report.html
-```
-
-### Chỉ chạy một vài nhóm
-```bash
-python3 ~/dev/sec-audit/sec_audit.py --only live,persistence
-```
-Các nhóm hợp lệ: `live`, `persistence`, `tools`, `defenses`.
+### Tuỳ chọn nâng cao
+- `--only live,persistence` — chỉ chạy một số nhóm (`live`, `persistence`, `tools`, `defenses`).
+- `--html <path>` — chọn đường dẫn lưu báo cáo HTML riêng.
+- `--no-html` — không xuất file HTML.
+- `--no-open` — vẫn xuất HTML nhưng không tự mở trình duyệt.
+- `--json <path>` — xuất thêm file JSON.
+- `--verbose` — in đầy đủ mọi danh sách chi tiết ra Terminal.
 
 ## Chạy unit test
 ```bash

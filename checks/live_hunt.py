@@ -14,7 +14,9 @@ GROUP = "live"
 
 # Đường dẫn tạm / dễ bị mã độc lợi dụng để chạy file tải về
 MAC_SUSPICIOUS_DIRS = ("/tmp/", "/private/tmp/", "/var/tmp/", "/dev/shm/", "/users/shared/")
+MAC_SHARED_ALLOWLIST = ("/users/shared/riot games/", "/users/shared/epic games/", "/users/shared/battle.net/")
 WIN_SUSPICIOUS_DIRS = ("\\temp\\", "\\tmp\\", "\\downloads\\", "\\users\\public\\", "\\$recycle.bin\\")
+WIN_SYSTEM_LISTEN_PROCS = {"system", "svchost", "lsass", "services", "wininit", "spoolsv"}
 
 # Tiến trình hệ thống Windows không bao giờ được chạy ngoài C:\Windows\...
 WIN_SYSTEM_PROCS = {
@@ -68,7 +70,8 @@ def classify_process_command(cmd: str, exe_path: str = "", is_windows: bool = Fa
     else:
         downloads_prefix = str(HOME / "Downloads").lower() + "/"
         first_token = lower_target.split()[0] if lower_target else ""
-        if any(first_token.startswith(p) for p in MAC_SUSPICIOUS_DIRS) or first_token.startswith(downloads_prefix):
+        is_allowed_shared = any(lower_target.startswith(p) for p in MAC_SHARED_ALLOWLIST)
+        if not is_allowed_shared and (any(first_token.startswith(p) for p in MAC_SUSPICIOUS_DIRS) or first_token.startswith(downloads_prefix)):
             hits.append(("HIGH", "chạy từ thư mục tạm/Downloads/Shared"))
 
     for label, pattern, sev in TUNNEL_OR_SHELL_PATTERNS:
@@ -144,6 +147,12 @@ def _check_processes_mac() -> list[Finding]:
         ))
 
     if remote_tools:
+        mac_fix: list[str] = []
+        joined_remote = " ".join(remote_tools).lower()
+        if "anydesk" in joined_remote:
+            mac_fix.append("osascript -e 'tell application \"AnyDesk\" to quit'")
+        if "teamviewer" in joined_remote:
+            mac_fix.append("osascript -e 'tell application \"TeamViewer\" to quit'")
         findings.append(Finding(
             id="live.remote_access",
             group=GROUP,
@@ -153,6 +162,7 @@ def _check_processes_mac() -> list[Finding]:
             details=limit_list(remote_tools, 15),
             why="Phần mềm remote access chạy ngầm có thể cho phép người khác điều khiển màn hình nếu bị lộ mật khẩu hoặc bị cài lén.",
             how_to_check="Xác nhận bạn có chủ động dùng app này không; nếu không dùng thường xuyên thì thoát hẳn và tắt tự khởi động.",
+            fix_cmds=mac_fix,
         ))
 
     if high_cpu:
@@ -231,6 +241,12 @@ def _check_processes_win() -> list[Finding]:
         ))
 
     if remote_tools:
+        win_fix: list[str] = []
+        joined_remote = " ".join(remote_tools).lower()
+        if "anydesk" in joined_remote:
+            win_fix.append("Stop-Service AnyDesk -Force; Set-Service AnyDesk -StartupType Manual")
+        if "teamviewer" in joined_remote:
+            win_fix.append("Stop-Service TeamViewer -Force; Set-Service TeamViewer -StartupType Manual")
         findings.append(Finding(
             id="live.remote_access",
             group=GROUP,
@@ -239,7 +255,8 @@ def _check_processes_win() -> list[Finding]:
             summary=f"Có {len(remote_tools)} tiến trình điều khiển từ xa.",
             details=limit_list(remote_tools, 15),
             why="Nếu không phải bạn cài và đang dùng, đây là cửa vào điều khiển máy phổ biến nhất.",
-            how_to_check="Kiểm tra Services & Task Manager, gỡ nếu không còn sử dụng.",
+            how_to_check="Kiểm tra Services & Task Manager, tắt tự chạy hoặc gỡ nếu không còn sử dụng.",
+            fix_cmds=win_fix,
         ))
 
     return findings
@@ -367,11 +384,13 @@ def _check_network_mac() -> list[Finding]:
 
 
 def _check_network_win() -> list[Finding]:
+    # Lưu ý: Get-Process.Id là Int32 còn OwningProcess là UInt32 → ép cùng kiểu string để lookup luôn khớp!
     ps = (
-        "$p=@{}; Get-Process | ForEach-Object { $p[$_.Id]=$_.ProcessName }; "
+        "$p=@{}; Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $p[[string]$_.Id]=$_.ProcessName }; "
         "Get-NetTCPConnection -State Listen,Established -ErrorAction SilentlyContinue | "
         "Select-Object State,LocalAddress,LocalPort,RemoteAddress,RemotePort,OwningProcess,"
-        "@{N='Proc';E={$p[$_.OwningProcess]}} | ConvertTo-Json -Depth 3 -Compress"
+        "@{N='Proc';E={$k=[string]$_.OwningProcess; if($p.ContainsKey($k)){$p[$k]}else{'unknown'}}} | "
+        "ConvertTo-Json -Depth 3 -Compress"
     )
     code, out, err = run_powershell(ps, timeout=20)
     if code != 0:
@@ -384,10 +403,12 @@ def _check_network_win() -> list[Finding]:
     except ValueError:
         return [Finding("live.network", GROUP, "Kết nối & cổng mạng Windows", "SKIP", "Output mạng không hợp lệ.")]
 
-    exposed: list[str] = []
+    exposed_app: list[str] = []
+    exposed_sys: list[str] = []
     local_only: list[str] = []
     suspicious_out: list[str] = []
     dangerous_listen = False
+    seen_listen: set[tuple[str, object, str, object]] = set()
 
     for r in rows:
         state = str(r.get("State") or "")
@@ -399,12 +420,19 @@ def _check_network_win() -> list[Finding]:
         rport = r.get("RemotePort")
 
         if state in ("Listen", "2"):
+            lkey = (proc, pid, laddr, lport)
+            if lkey in seen_listen:
+                continue
+            seen_listen.add(lkey)
             desc = f"{proc} (PID {pid}) → {laddr}:{lport}"
             if _is_exposed_bind(laddr):
                 if lport in SUSPICIOUS_PORTS:
                     dangerous_listen = True
-                    desc = f"[CỔNG NGUY HIỂM] {desc}"
-                exposed.append(desc)
+                    exposed_app.append(f"[CỔNG NGUY HIỂM] {desc}")
+                elif proc.lower() in WIN_SYSTEM_LISTEN_PROCS or pid == 4:
+                    exposed_sys.append(desc)
+                else:
+                    exposed_app.append(desc)
             else:
                 local_only.append(desc)
         elif state in ("Established", "5") and raddr not in ("127.0.0.1", "::1", "0.0.0.0", "::"):
@@ -412,16 +440,27 @@ def _check_network_win() -> list[Finding]:
                 suspicious_out.append(f"{proc} (PID {pid}) → {raddr}:{rport}")
 
     findings: list[Finding] = []
-    if exposed:
+    all_exposed = exposed_app + exposed_sys
+    if exposed_app or dangerous_listen:
         findings.append(Finding(
             id="live.listen_exposed",
             group=GROUP,
-            title="Cổng TCP đang lắng nghe ra ngoài (0.0.0.0 / ::)",
+            title="Cổng TCP của ứng dụng đang lắng nghe ra ngoài (0.0.0.0 / ::)",
             severity="HIGH" if dangerous_listen else "WARN",
-            summary=f"Có {len(exposed)} cổng mở ra mọi giao diện (và {len(local_only)} cổng localhost).",
-            details=limit_list(exposed, 25),
-            why="Các dịch vụ bind 0.0.0.0 có thể bị truy cập từ máy khác trong mạng LAN.",
-            how_to_check="Kiểm tra tiến trình lạ bằng `Get-Process -Id <PID> | Format-List Path,Company`.",
+            summary=f"Có {len(exposed_app)} cổng ứng dụng (và {len(exposed_sys)} cổng hệ thống Windows, {len(local_only)} cổng localhost).",
+            details=limit_list(exposed_app + exposed_sys, 30),
+            why="Các dịch vụ ứng dụng bind 0.0.0.0 có thể bị truy cập từ máy khác trong mạng LAN.",
+            how_to_check="Rà các cổng ứng dụng đứng đầu danh sách; kiểm tra chi tiết PID lạ bằng lệnh bên dưới.",
+            fix_cmds=["Get-Process -Id <PID> | Format-List Name,Path,Company"],
+        ))
+    elif exposed_sys:
+        findings.append(Finding(
+            id="live.listen_exposed",
+            group=GROUP,
+            title="Cổng TCP đang mở ra ngoài (chỉ có dịch vụ hệ thống Windows)",
+            severity="OK",
+            summary=f"Không có ứng dụng bên thứ 3 mở cổng ra ngoài ({len(exposed_sys)} cổng mặc định của Windows, {len(local_only)} cổng localhost).",
+            details=limit_list(exposed_sys, 20),
         ))
     else:
         findings.append(Finding("live.listen_exposed", GROUP, "Cổng TCP đang mở ra ngoài", "OK", f"Không có cổng mở ra 0.0.0.0 (có {len(local_only)} cổng localhost)."))

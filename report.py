@@ -47,7 +47,13 @@ def sort_findings(findings: list[Finding]) -> list[Finding]:
     return sorted(findings, key=lambda f: (SEVERITY_RANK.get(f.severity, 99), f.group, f.id))
 
 
-def print_terminal(findings: list[Finding], meta: dict, use_color: bool = True, show_ok_details: bool = False) -> None:
+def print_terminal(
+    findings: list[Finding],
+    meta: dict,
+    use_color: bool = True,
+    verbose: bool = False,
+    max_term_details: int = 6,
+) -> None:
     def c(code: str, text: str) -> str:
         if not use_color:
             return text
@@ -75,19 +81,24 @@ def print_terminal(findings: list[Finding], meta: dict, use_color: bool = True, 
             tag = c(f.severity, f"[{f.severity:<8}]")
             print(f"  {tag} {c('BOLD', f.title)}")
             print(f"             {f.summary}")
-            show_details = f.severity in ("CRITICAL", "HIGH", "WARN") or (f.severity == "INFO" and bool(f.details)) or show_ok_details
+            show_details = f.severity in ("CRITICAL", "HIGH", "WARN") or verbose
             if show_details and f.details:
-                for line in f.details:
+                shown = f.details if verbose else f.details[:max_term_details]
+                for line in shown:
                     print(c("DIM", f"               • {line}"))
-            if f.severity in ("CRITICAL", "HIGH", "WARN") and f.why:
-                print(f"             {c('DIM', 'Vì sao đáng chú ý:')} {f.why}")
-            if f.severity in ("CRITICAL", "HIGH", "WARN", "SKIP") and f.how_to_check:
-                print(f"             {c('DIM', 'Cách kiểm / xử lý:')} {f.how_to_check}")
+                hidden = len(f.details) - len(shown)
+                if hidden > 0:
+                    print(c("DIM", f"               ... (+{hidden} mục nữa — xem đầy đủ trong báo cáo HTML hoặc chạy --verbose)"))
+            if f.severity in ("CRITICAL", "HIGH", "WARN") and f.how_to_check:
+                print(f"             {c('DIM', 'Cách xử lý:')} {f.how_to_check}")
+            if f.severity in ("CRITICAL", "HIGH", "WARN") and f.fix_cmds:
+                for cmd in (f.fix_cmds if verbose else f.fix_cmds[:2]):
+                    print(f"             {c('INFO', '$')} {cmd}")
     print()
 
 
 def render_html(findings: list[Finding], meta: dict) -> str:
-    """Sinh file HTML tự chứa hoàn toàn (escape toàn bộ nội dung để chống XSS)."""
+    """Sinh file HTML tự chứa hoàn toàn (escape toàn bộ nội dung để chống XSS, có nút Copy lệnh)."""
     counts = Counter(f.severity for f in findings)
     ordered = sort_findings(findings)
     e = html.escape
@@ -97,9 +108,29 @@ def render_html(findings: list[Finding], meta: dict) -> str:
         details_html = ""
         if f.details:
             li = "".join(f"<li><code>{e(d)}</code></li>" for d in f.details)
-            details_html = f'<ul class="details">{li}</ul>'
+            ul = f'<ul class="details">{li}</ul>'
+            # Thu gọn sẵn mục INFO/OK hoặc danh sách dài (> 6 dòng) cho thoáng mắt
+            if f.severity in ("INFO", "OK") or len(f.details) > 6:
+                open_attr = " open" if f.severity in ("CRITICAL", "HIGH") else ""
+                details_html = f'<details class="fold"{open_attr}><summary>Xem chi tiết ({len(f.details)} mục)</summary>{ul}</details>'
+            else:
+                details_html = ul
+
         why_html = f'<p class="meta"><b>Vì sao đáng chú ý:</b> {e(f.why)}</p>' if f.why else ""
         fix_html = f'<p class="meta"><b>Cách kiểm / xử lý:</b> {e(f.how_to_check)}</p>' if f.how_to_check else ""
+
+        cmds_html = ""
+        if f.fix_cmds:
+            rows = []
+            for cmd in f.fix_cmds:
+                rows.append(
+                    f'<div class="cmd-row">'
+                    f'<code class="cmd-text">{e(cmd)}</code>'
+                    f'<button type="button" class="copy-btn" data-cmd="{e(cmd, quote=True)}">Copy</button>'
+                    f'</div>'
+                )
+            cmds_html = f'<div class="cmd-box"><div class="cmd-label">Lệnh gợi ý (copy chạy thủ công, tool không tự sửa máy):</div>{"".join(rows)}</div>'
+
         cards_html.append(
             f'<article class="card sev-{e(f.severity)}" data-sev="{e(f.severity)}" data-group="{e(f.group)}">'
             f'<div class="card-head">'
@@ -108,7 +139,7 @@ def render_html(findings: list[Finding], meta: dict) -> str:
             f'</div>'
             f'<h3>{e(f.title)}</h3>'
             f'<p class="summary">{e(f.summary)}</p>'
-            f'{details_html}{why_html}{fix_html}'
+            f'{details_html}{why_html}{fix_html}{cmds_html}'
             f'</article>'
         )
 
@@ -157,8 +188,17 @@ def render_html(findings: list[Finding], meta: dict) -> str:
   .summary {{ margin:0 0 8px; }}
   .meta {{ margin:6px 0 0; color:var(--muted); font-size:13px; }}
   .meta b {{ color:var(--text); }}
+  .fold {{ margin:8px 0; }}
+  .fold summary {{ cursor:pointer; color:var(--info); font-size:13px; user-select:none; }}
   .details {{ margin:8px 0; padding-left:18px; }}
   .details li {{ margin:3px 0; word-break:break-word; }}
+  .cmd-box {{ margin-top:10px; padding:10px 12px; border-radius:8px; background:#0b0f14; border:1px solid var(--line); }}
+  .cmd-label {{ font-size:12px; color:var(--muted); margin-bottom:6px; }}
+  .cmd-row {{ display:flex; align-items:center; gap:10px; justify-content:space-between; padding:6px 8px; border-radius:6px; background:#121820; margin-top:6px; }}
+  .cmd-text {{ word-break:break-all; color:#79c0ff; }}
+  .copy-btn {{ flex:0 0 auto; border:1px solid var(--line); background:#21262d; color:var(--text); border-radius:6px; padding:4px 10px; font-size:12px; cursor:pointer; }}
+  .copy-btn:hover {{ border-color:#58a6ff; }}
+  .copy-btn.copied {{ border-color:var(--ok); color:var(--ok); }}
   code {{ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; color:#c9d1d9; }}
 </style>
 </head>
@@ -194,6 +234,39 @@ def render_html(findings: list[Finding], meta: dict) -> str:
     }});
   }}
   q.addEventListener('input', apply);
+
+  async function copyText(text) {{
+    try {{
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        await navigator.clipboard.writeText(text);
+        return true;
+      }}
+    }} catch (e) {{}}
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {{ ok = document.execCommand('copy'); }} catch (e) {{}}
+    document.body.removeChild(ta);
+    return ok;
+  }}
+
+  for (const btn of document.querySelectorAll('.copy-btn')) {{
+    btn.addEventListener('click', async () => {{
+      const ok = await copyText(btn.dataset.cmd || '');
+      if (ok) {{
+        btn.textContent = 'Đã copy ✓';
+        btn.classList.add('copied');
+        setTimeout(() => {{
+          btn.textContent = 'Copy';
+          btn.classList.remove('copied');
+        }}, 1500);
+      }}
+    }});
+  }}
 </script>
 </body>
 </html>

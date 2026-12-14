@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+import tempfile
+import webbrowser
 from pathlib import Path
 
 from checks import Finding, live_hunt, os_defenses, persistence, tools_integrity
@@ -39,7 +41,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--html",
         type=Path,
-        help="Xuất thêm báo cáo HTML tự chứa (quyền 0600 trên macOS).",
+        help="Đường dẫn lưu báo cáo HTML (mặc định lưu vào thư mục tạm và tự mở trình duyệt).",
+    )
+    parser.add_argument(
+        "--no-html",
+        action="store_true",
+        help="Không xuất file báo cáo HTML.",
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Xuất file HTML nhưng không tự mở trình duyệt.",
     )
     parser.add_argument(
         "--json",
@@ -54,7 +66,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="In cả danh sách chi tiết của mục OK.",
+        help="In đầy đủ mọi danh sách chi tiết ra terminal (mặc định in gọn, xem đủ trong HTML).",
     )
     return parser.parse_args(argv)
 
@@ -85,14 +97,23 @@ def main(argv: list[str] | None = None) -> int:
 
     meta = build_metadata()
     use_color = (not args.no_color) and sys.stdout.isatty()
-    print_terminal(findings, meta, use_color=use_color, show_ok_details=args.verbose)
+    print_terminal(findings, meta, use_color=use_color, verbose=args.verbose)
 
-    if args.html:
-        write_html_report(args.html, findings, meta)
-        print(f"Đã xuất báo cáo HTML: {args.html}")
+    if not args.no_html:
+        html_path = args.html if args.html else (Path(tempfile.gettempdir()) / "sec-audit-report.html")
+        write_html_report(html_path, findings, meta)
+        resolved = html_path.resolve()
+        opened = False
+        if not args.no_open:
+            try:
+                opened = bool(webbrowser.open(resolved.as_uri()))
+            except Exception:  # noqa: BLE001
+                opened = False
+        status_note = " (đã tự mở trên trình duyệt)" if opened else ""
+        print(f"Báo cáo HTML đầy đủ: {resolved}{status_note}")
     if args.json:
         write_json_report(args.json, findings, meta)
-        print(f"Đã xuất báo cáo JSON: {args.json}")
+        print(f"Đã xuất báo cáo JSON: {args.json.resolve()}")
 
     has_critical = any(f.severity in ("CRITICAL", "HIGH") for f in findings)
     return 1 if has_critical else 0

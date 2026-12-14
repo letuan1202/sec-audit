@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import plistlib
@@ -38,6 +39,25 @@ SUSPICIOUS_CMD_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
 ]
 
 SHELL_RC_FILES = (".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile")
+MAC_SHARED_ALLOWLIST = ("/users/shared/riot games/", "/users/shared/epic games/", "/users/shared/battle.net/")
+TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def is_tailscale_ip(ip_str: str) -> bool:
+    """Kiểm tra IP thuộc dải CGNAT/Tailscale (100.64.0.0/10)."""
+    try:
+        return ipaddress.ip_address(ip_str.strip()) in TAILSCALE_NET
+    except ValueError:
+        return False
+
+
+def is_builtin_wmi_subscription(filter_name: str, consumer_name: str, consumer_class: str) -> bool:
+    """Bỏ qua WMI Event Subscription mặc định có sẵn của Windows (SCM Event Log)."""
+    return (
+        filter_name.strip().lower() == "scm event log filter"
+        and consumer_name.strip().lower() == "scm event log consumer"
+        and consumer_class.strip().lower() in ("nteventlogeventconsumer", "")
+    )
 
 
 def scan_text_for_suspicious_lines(text: str, source_label: str) -> list[tuple[str, str]]:
@@ -101,7 +121,11 @@ def _check_launch_items_mac() -> list[Finding]:
             third_party.append(row)
 
             # Kiểm tra lệnh nguy hiểm
+            lower_cmd = full_cmd.lower()
+            is_allowed_shared = any(p in lower_cmd for p in MAC_SHARED_ALLOWLIST)
             for name, pattern, sev in SUSPICIOUS_CMD_PATTERNS:
+                if name == "temp_path_exec" and is_allowed_shared:
+                    continue
                 if pattern.search(full_cmd):
                     suspicious.append(f"[{name}] {row}")
                     if rank[sev] > rank[max_sev]:
@@ -313,13 +337,19 @@ def _check_persistence_win() -> list[Finding]:
                 details=limit_list(all_reg, 25),
             ))
 
-    # 2. Scheduled Tasks ngoài Microsoft + WMI Event Subscriptions
+    # 2. Scheduled Tasks ngoài Microsoft + WMI Event Subscriptions (lấy tên gọn, không dump nguyên CimInstance)
     ps_tasks = r"""
     $tasks = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.State -ne 'Disabled' } | ForEach-Object {
       $acts = ($_.Actions | ForEach-Object { ($_.Execute + ' ' + $_.Arguments).Trim() }) -join '; '
       [PSCustomObject]@{ Name=$_.TaskName; Path=$_.TaskPath; Action=$acts }
     }
-    $wmi = Get-CimInstance -Namespace root\subscription -ClassName __FilterToConsumerBinding -ErrorAction SilentlyContinue | Select-Object Filter,Consumer
+    $wmi = Get-CimInstance -Namespace root\subscription -ClassName __FilterToConsumerBinding -ErrorAction SilentlyContinue | ForEach-Object {
+      [PSCustomObject]@{
+        FilterName=[string]$_.Filter.Name
+        ConsumerName=[string]$_.Consumer.Name
+        ConsumerClass=[string]$_.Consumer.CimClass.CimClassName
+      }
+    }
     [PSCustomObject]@{ Tasks=$tasks; Wmi=$wmi } | ConvertTo-Json -Depth 4 -Compress
     """
     code, out, err = run_powershell(ps_tasks, timeout=25)
@@ -365,19 +395,35 @@ def _check_persistence_win() -> list[Finding]:
                 details=limit_list(all_tasks, 25),
             ))
 
-        if wmi:
+        custom_wmi: list[str] = []
+        builtin_wmi_count = 0
+        for x in wmi:
+            if not isinstance(x, dict):
+                continue
+            fname = str(x.get("FilterName") or x.get("Filter") or "").strip()
+            cname = str(x.get("ConsumerName") or x.get("Consumer") or "").strip()
+            cclass = str(x.get("ConsumerClass") or "").strip()
+            if is_builtin_wmi_subscription(fname, cname, cclass):
+                builtin_wmi_count += 1
+                continue
+            suffix = f" ({cclass})" if cclass else ""
+            custom_wmi.append(f"{fname} → {cname}{suffix}")
+
+        if custom_wmi:
             findings.append(Finding(
                 id="persist.win_wmi",
                 group=GROUP,
-                title="Phát hiện WMI Event Subscription (điểm bám trụ nâng cao)",
+                title="Phát hiện WMI Event Subscription lạ (điểm bám trụ nâng cao)",
                 severity="HIGH",
-                summary=f"Có {len(wmi)} WMI Event Subscription trong root\\subscription.",
-                details=limit_list([f"{x.get('Filter')} -> {x.get('Consumer')}" for x in wmi], 15),
+                summary=f"Có {len(custom_wmi)} WMI Event Subscription ngoài mặc định trong root\\subscription.",
+                details=limit_list(custom_wmi, 15),
                 why="Người dùng thông thường gần như không bao giờ dùng WMI Event Subscription — đây là kỹ thuật ẩn backdoor không cần file (fileless persistence).",
-                how_to_check="Kiểm tra kỹ bằng PowerShell `Get-CimInstance -Namespace root\\subscription -ClassName __EventConsumer` hoặc Autoruns.",
+                how_to_check="Kiểm tra chi tiết Consumer bằng lệnh PowerShell bên dưới hoặc mở Microsoft Sysinternals Autoruns.",
+                fix_cmds=["Get-CimInstance -Namespace root\\subscription -ClassName __EventConsumer | Format-List *"],
             ))
         else:
-            findings.append(Finding("persist.win_wmi", GROUP, "WMI Event Subscriptions", "OK", "Không có WMI Event Subscription lạ."))
+            note = f" (chỉ có {builtin_wmi_count} mục SCM Event Log mặc định của Windows)." if builtin_wmi_count else "."
+            findings.append(Finding("persist.win_wmi", GROUP, "WMI Event Subscriptions", "OK", f"Không có WMI Event Subscription lạ{note}"))
 
     return findings
 
@@ -392,6 +438,7 @@ def _check_hosts_and_authorized_keys() -> list[Finding]:
         findings.append(Finding("persist.hosts", GROUP, "Tệp cấu hình hosts", "SKIP", f"Không đọc được {hosts_path}"))
     else:
         external_entries: list[str] = []
+        tailscale_entries: list[str] = []
         local_entries: list[str] = []
         for lineno, line in enumerate(content.splitlines(), start=1):
             clean = line.split("#", 1)[0].strip()
@@ -406,6 +453,8 @@ def _check_hosts_and_authorized_keys() -> list[Finding]:
             row = f"dòng {lineno}: {ip} → {domains}"
             if ip in ("127.0.0.1", "0.0.0.0", "::1"):
                 local_entries.append(row)
+            elif is_tailscale_ip(ip) or ".ts.net" in domains.lower():
+                tailscale_entries.append(row)
             else:
                 external_entries.append(row)
 
@@ -415,19 +464,26 @@ def _check_hosts_and_authorized_keys() -> list[Finding]:
                 group=GROUP,
                 title="Tệp hosts có dòng trỏ tên miền sang IP bên ngoài",
                 severity="WARN",
-                summary=f"Có {len(external_entries)} dòng trỏ sang IP ngoài (và {len(local_entries)} dòng trỏ local).",
-                details=limit_list(external_entries + local_entries, 25),
+                summary=f"Có {len(external_entries)} dòng trỏ sang IP ngoài (cùng {len(tailscale_entries)} dòng Tailscale/VPN và {len(local_entries)} dòng local).",
+                details=limit_list(external_entries + tailscale_entries + local_entries, 25),
                 why="Mã độc hay sửa file hosts để chuyển hướng trang ngân hàng/đăng nhập sang server giả, hoặc chặn máy cập nhật antivirus.",
                 how_to_check=f"Xem lại `{hosts_path}` xem các dòng IP ngoài có phải bạn tự thêm cho việc dev không.",
+                fix_cmds=[f"notepad {hosts_path}" if IS_WIN else f"cat {hosts_path}"],
             ))
         else:
+            extras: list[str] = []
+            if tailscale_entries:
+                extras.append(f"{len(tailscale_entries)} dòng Tailscale/VPN")
+            if local_entries:
+                extras.append(f"{len(local_entries)} dòng local dev")
+            note = f" (có {', '.join(extras)})." if extras else "."
             findings.append(Finding(
                 id="persist.hosts",
                 group=GROUP,
                 title="Tệp cấu hình hosts",
                 severity="OK",
-                summary=f"Không có dòng trỏ tên miền ra IP ngoài" + (f" (có {len(local_entries)} dòng local dev)." if local_entries else "."),
-                details=limit_list(local_entries, 15),
+                summary=f"Không có dòng trỏ tên miền ra IP ngoài{note}",
+                details=limit_list(tailscale_entries + local_entries, 15),
             ))
 
     # 2. ~/.ssh/authorized_keys (CHỈ đọc public keys, tuyệt đối không đụng private key)

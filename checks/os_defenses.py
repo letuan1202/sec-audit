@@ -55,7 +55,8 @@ def _check_mac_core_defenses() -> list[Finding]:
         findings.append(Finding(
             "def.mac_gatekeeper", GROUP, "Gatekeeper đang TẮT", "HIGH", msg,
             why="Tắt Gatekeeper cho phép chạy ứng dụng tải từ Internet mà không kiểm tra chữ ký & notarization của Apple.",
-            how_to_check="Bật lại bằng `sudo spctl --master-enable` (hoặc System Settings → Privacy & Security).",
+            how_to_check="Bật lại bằng lệnh bên dưới hoặc tại System Settings → Privacy & Security.",
+            fix_cmds=["sudo spctl --master-enable"],
         ))
     elif msg:
         findings.append(Finding("def.mac_gatekeeper", GROUP, "Gatekeeper", "SKIP", f"Không kiểm được trạng thái Gatekeeper: {msg}"))
@@ -93,7 +94,11 @@ def _check_mac_core_defenses() -> list[Finding]:
                 "def.mac_firewall", GROUP, "Tường lửa macOS đang TẮT", "WARN",
                 out.strip() or "Firewall is disabled.",
                 why="Khi dùng Wi-Fi công cộng/quán cà phê, tắt tường lửa khiến các cổng mở trên máy dễ bị quét và truy cập.",
-                how_to_check="Bật tại System Settings → Network → Firewall.",
+                how_to_check="Bật tại System Settings → Network → Firewall hoặc chạy 2 lệnh bên dưới (bật Firewall + Stealth Mode).",
+                fix_cmds=[
+                    "sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate on",
+                    "sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setstealthmode on",
+                ],
             ))
 
     # 5. Remote services (SSH / Screen Sharing) — đọc không cần sudo qua launchctl
@@ -112,12 +117,16 @@ def _check_mac_core_defenses() -> list[Finding]:
             if m and m.group(1).lower() in ("false", "enabled"):
                 active_remote.append(f"{label} ({svc})")
         if active_remote:
+            rem_cmds: list[str] = []
+            if any("com.openssh.sshd" in x for x in active_remote):
+                rem_cmds.append("sudo systemsetup -setremotelogin off")
             findings.append(Finding(
                 "def.mac_remote_svc", GROUP, "Dịch vụ chia sẻ / truy cập từ xa đang BẬT", "WARN",
                 f"Đang bật {len(active_remote)} dịch vụ truy cập từ xa.",
                 details=active_remote,
                 why="Nếu bạn không cần SSH hay điều khiển màn hình vào máy Mac từ máy khác, bật sẵn các dịch vụ này làm tăng bề mặt bị tấn công.",
                 how_to_check="Kiểm tra và tắt tại System Settings → General → Sharing.",
+                fix_cmds=rem_cmds,
             ))
         else:
             findings.append(Finding("def.mac_remote_svc", GROUP, "Dịch vụ truy cập từ xa (SSH/Screen/File Sharing)", "OK", "Không có dịch vụ chia sẻ từ xa nào đang bật."))
@@ -261,7 +270,8 @@ def _check_win_core_defenses() -> list[Finding]:
             "def.win_defender", GROUP, "Windows Defender Real-Time Protection đang TẮT", "CRITICAL",
             f"RealTime=False, TamperProtection={d.get('Tamper')}, SignatureAge={d.get('SigAge')} ngày.",
             why="Tắt Real-Time Protection khiến máy không còn lá chắn chặn mã độc tức thời (trừ khi bạn dùng antivirus khác thay thế).",
-            how_to_check="Mở Windows Security → Virus & threat protection để kiểm tra.",
+            how_to_check="Mở Windows Security → Virus & threat protection hoặc chạy lệnh PowerShell (Admin) bên dưới.",
+            fix_cmds=["Set-MpPreference -DisableRealtimeMonitoring $false"],
         ))
     elif d.get("RealTime") is True:
         sig_age = d.get("SigAge")
@@ -295,7 +305,12 @@ def _check_win_core_defenses() -> list[Finding]:
         fws = [fws]
     off_fw = [str(x.get("Name")) for x in fws if x.get("Enabled") in (False, 0)]
     if off_fw:
-        findings.append(Finding("def.win_fw", GROUP, "Windows Firewall bị tắt", "HIGH", f"Đang tắt trên profile: {', '.join(off_fw)}."))
+        findings.append(Finding(
+            "def.win_fw", GROUP, "Windows Firewall bị tắt", "HIGH",
+            f"Đang tắt trên profile: {', '.join(off_fw)}.",
+            how_to_check="Bật lại tại Windows Security → Firewall & network protection hoặc chạy lệnh PowerShell (Admin) bên dưới.",
+            fix_cmds=["Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True"],
+        ))
     elif fws:
         findings.append(Finding("def.win_fw", GROUP, "Windows Firewall", "OK", "Cả 3 profile tường lửa đều đang BẬT."))
 
@@ -307,7 +322,12 @@ def _check_win_core_defenses() -> list[Finding]:
 
     # 5. RDP
     if data.get("RDPDenied") == 0:
-        findings.append(Finding("def.win_rdp", GROUP, "Remote Desktop (RDP) đang BẬT", "WARN", "fDenyTSConnections = 0 — máy đang cho phép kết nối RDP.", how_to_check="Tắt tại Settings → System → Remote Desktop nếu không dùng."))
+        findings.append(Finding(
+            "def.win_rdp", GROUP, "Remote Desktop (RDP) đang BẬT", "WARN",
+            "fDenyTSConnections = 0 — máy đang cho phép kết nối RDP.",
+            how_to_check="Tắt tại Settings → System → Remote Desktop hoặc chạy lệnh PowerShell (Admin) bên dưới.",
+            fix_cmds=["Set-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name 'fDenyTSConnections' -Value 1"],
+        ))
     else:
         findings.append(Finding("def.win_rdp", GROUP, "Remote Desktop (RDP)", "OK", "RDP đang TẮT."))
 
@@ -376,11 +396,17 @@ def _check_ssh_permissions_and_exposed_files() -> list[Finding]:
                 pass
 
         if bad_perms:
+            chmod_cmds: list[str] = []
+            for item in bad_perms:
+                target_path = item.split(" đang để quyền", 1)[0].strip()
+                mode_str = "700" if target_path == "~/.ssh" else "600"
+                chmod_cmds.append(f"chmod {mode_str} {target_path}")
             findings.append(Finding(
                 "def.file_perms", GROUP, "Quyền thư mục SSH / tệp credential quá mở", "WARN",
                 f"Có {len(bad_perms)} đường dẫn nhạy cảm đang cho phép group/others đọc.",
                 details=bad_perms,
-                how_to_check="Thu hẹp bằng `chmod 700 ~/.ssh` và `chmod 600 <tệp>`.",
+                how_to_check="Chạy lệnh bên dưới để thu hẹp quyền về riêng chủ sở hữu.",
+                fix_cmds=chmod_cmds[:8],
             ))
         elif perm_blocked:
             findings.append(Finding(

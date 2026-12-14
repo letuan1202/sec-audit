@@ -53,6 +53,7 @@ class Finding:
     details: list[str] = field(default_factory=list)
     why: str = ""
     how_to_check: str = ""
+    fix_cmds: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.severity not in SEVERITY_RANK:
@@ -61,6 +62,7 @@ class Finding:
         self.details = [redact_text(str(d)) for d in self.details]
         self.why = redact_text(self.why)
         self.how_to_check = redact_text(self.how_to_check)
+        self.fix_cmds = [redact_text(str(c)) for c in self.fix_cmds if str(c).strip()]
 
     def to_dict(self) -> dict:
         return {
@@ -72,6 +74,7 @@ class Finding:
             "details": self.details,
             "why": self.why,
             "how_to_check": self.how_to_check,
+            "fix_cmds": self.fix_cmds,
         }
 
 
