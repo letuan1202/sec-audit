@@ -9,20 +9,24 @@ Công cụ cá nhân thuần Python 3 (không cần `pip install`) để rà đ�
 ## Cách chạy
 
 ### macOS
+- **Cách 1 — Chạy nhanh 1 dòng (không cần quan tâm thư mục lưu):**
 ```bash
-# Quét đầy đủ + tự mở báo cáo HTML trên trình duyệt:
-python3 ~/dev/sec-audit/sec_audit.py
-
-# Quét nhanh (bỏ qua codesign toàn bộ /Applications):
-python3 ~/dev/sec-audit/sec_audit.py --fast
-
-# Không tự mở trình duyệt / in đầy đủ chi tiết ra Terminal:
-python3 ~/dev/sec-audit/sec_audit.py --no-open --verbose
+rm -rf /tmp/sec-audit && git clone --depth 1 https://github.com/letuan1202/sec-audit.git /tmp/sec-audit && python3 /tmp/sec-audit/sec_audit.py
 ```
+- **Cách 2 — Tải ZIP giải nén ở bất kỳ thư mục nào (`Downloads`, `Desktop`, `work`…):**
+  - Bấm đúp **`run_mac.command`** *(tự tìm đúng thư mục hiện tại và tự mở báo cáo HTML)*.
+  - Hoặc mở Terminal ngay trong thư mục đó và chạy:
+```bash
+python3 sec_audit.py
+# Quét nhanh (bỏ qua codesign toàn bộ /Applications):
+python3 sec_audit.py --fast
+```
+*(Mẹo: nếu tải ZIP từ trình duyệt mà macOS báo không cho mở `run_mac.command` khi bấm đúp, click chuột phải → **Open**, hoặc mở Terminal gõ `python3 ` rồi kéo thả file `sec_audit.py` vào cửa sổ Terminal.)*
 
 ### Windows
-- **Cách nhanh nhất:** Bấm đúp `run_windows.bat` *(hoặc click chuột phải → **Run as administrator** để đọc thêm BitLocker & Defender Exclusions)* — chạy xong tự mở báo cáo HTML.
-- **Hoặc chạy trong PowerShell:**
+- **Cách 1 — Tải ZIP giải nén ở bất kỳ thư mục nào:**
+  - Bấm đúp **`run_windows.bat`** *(hoặc click chuột phải → **Run as administrator** để đọc thêm BitLocker & Defender Exclusions)* — chạy xong tự mở báo cáo HTML.
+- **Cách 2 — Mở PowerShell ngay trong thư mục vừa giải nén:**
 ```powershell
 python .\sec_audit.py
 # Quét nhanh:
@@ -32,6 +36,7 @@ python .\sec_audit.py --fast
 
 ### Tuỳ chọn nâng cao
 - `--only live,persistence` — chỉ chạy một số nhóm (`live`, `persistence`, `tools`, `defenses`).
+- `--fast` — bỏ qua kiểm chữ ký số toàn bộ app/tiến trình để chạy cực nhanh.
 - `--html <path>` — chọn đường dẫn lưu báo cáo HTML riêng.
 - `--no-html` — không xuất file HTML.
 - `--no-open` — vẫn xuất HTML nhưng không tự mở trình duyệt.
@@ -40,5 +45,5 @@ python .\sec_audit.py --fast
 
 ## Chạy unit test
 ```bash
-python3 -m unittest discover -s ~/dev/sec-audit -v
+python3 -m unittest discover -v
 ```
