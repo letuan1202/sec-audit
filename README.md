@@ -24,9 +24,13 @@ python3 sec_audit.py --fast
 *(Mẹo: nếu tải ZIP từ trình duyệt mà macOS báo không cho mở `run_mac.command` khi bấm đúp, click chuột phải → **Open**, hoặc mở Terminal gõ `python3 ` rồi kéo thả file `sec_audit.py` vào cửa sổ Terminal.)*
 
 ### Windows
-- **Cách 1 — Tải ZIP giải nén ở bất kỳ thư mục nào:**
+- **Cách 1 — Chạy nhanh 1 dòng trong PowerShell (không cần quan tâm thư mục, không cần cả `git`):**
+```powershell
+$d="$env:TEMP\sec-audit"; Remove-Item $d -Recurse -Force -EA 0; Invoke-WebRequest https://github.com/letuan1202/sec-audit/archive/refs/heads/main.zip -OutFile "$d.zip"; Expand-Archive "$d.zip" $d -Force; python "$d\sec-audit-main\sec_audit.py"
+```
+- **Cách 2 — Tải ZIP giải nén ở bất kỳ thư mục nào (`Downloads`, `Desktop`, `work`…):**
   - Bấm đúp **`run_windows.bat`** *(hoặc click chuột phải → **Run as administrator** để đọc thêm BitLocker & Defender Exclusions)* — chạy xong tự mở báo cáo HTML.
-- **Cách 2 — Mở PowerShell ngay trong thư mục vừa giải nén:**
+  - Hoặc mở PowerShell ngay trong thư mục vừa giải nén:
 ```powershell
 python .\sec_audit.py
 # Quét nhanh:
