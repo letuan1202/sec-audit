@@ -1,0 +1,11 @@
+# Python cache (chứa đường dẫn máy local trong bytecode)
+__pycache__/
+*.py[cod]
+
+# Báo cáo bảo mật xuất ra (tuyệt đối không commit lên Git)
+*.html
+*.json
+
+# Tệp hệ điều hành
+.DS_Store
+Thumbs.db

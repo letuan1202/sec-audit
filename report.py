@@ -1,0 +1,226 @@
+"""Xuất báo cáo ra Terminal (có màu), HTML tự chứa (không CDN) và JSON."""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import platform
+import socket
+import sys
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+from checks import Finding, SEVERITIES, SEVERITY_RANK
+
+GROUP_TITLES = {
+    "live": "1. Tiến trình & Kết nối mạng đang sống",
+    "persistence": "2. Điểm bám trụ, Tự khởi động & Cửa hậu",
+    "tools": "3. Độ sạch App, CLI Tools, Extension & AI/MCP",
+    "defenses": "4. Lá chắn Hệ điều hành, Quyền nhạy cảm & Vệ sinh tệp",
+}
+
+ANSI = {
+    "CRITICAL": "\033[1;97;41m",
+    "HIGH": "\033[1;31m",
+    "WARN": "\033[1;33m",
+    "INFO": "\033[36m",
+    "OK": "\033[32m",
+    "SKIP": "\033[90m",
+    "BOLD": "\033[1m",
+    "DIM": "\033[2m",
+    "RESET": "\033[0m",
+}
+
+
+def build_metadata() -> dict:
+    return {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "hostname": socket.gethostname(),
+        "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
+        "python": platform.python_version(),
+    }
+
+
+def sort_findings(findings: list[Finding]) -> list[Finding]:
+    return sorted(findings, key=lambda f: (SEVERITY_RANK.get(f.severity, 99), f.group, f.id))
+
+
+def print_terminal(findings: list[Finding], meta: dict, use_color: bool = True, show_ok_details: bool = False) -> None:
+    def c(code: str, text: str) -> str:
+        if not use_color:
+            return text
+        return f"{ANSI.get(code, '')}{text}{ANSI['RESET']}"
+
+    counts = Counter(f.severity for f in findings)
+    print()
+    print(c("BOLD", "=== SEC-AUDIT — KIỂM TRA BẢO MẬT & SĂN DẤU HIỆU LẠ ==="))
+    print(c("DIM", f"Máy: {meta['hostname']} | Hệ điều hành: {meta['os']} | Thời gian: {meta['generated_at']}"))
+    bar = "  ".join(f"{c(sev, sev)}: {counts.get(sev, 0)}" for sev in SEVERITIES)
+    print(f"Tổng hợp: {bar}")
+    print("-" * 78)
+
+    by_group: dict[str, list[Finding]] = {}
+    for f in sort_findings(findings):
+        by_group.setdefault(f.group, []).append(f)
+
+    for group_key in ("live", "persistence", "tools", "defenses"):
+        items = by_group.get(group_key)
+        if not items:
+            continue
+        print()
+        print(c("BOLD", GROUP_TITLES.get(group_key, group_key)))
+        for f in items:
+            tag = c(f.severity, f"[{f.severity:<8}]")
+            print(f"  {tag} {c('BOLD', f.title)}")
+            print(f"             {f.summary}")
+            show_details = f.severity in ("CRITICAL", "HIGH", "WARN") or (f.severity == "INFO" and bool(f.details)) or show_ok_details
+            if show_details and f.details:
+                for line in f.details:
+                    print(c("DIM", f"               • {line}"))
+            if f.severity in ("CRITICAL", "HIGH", "WARN") and f.why:
+                print(f"             {c('DIM', 'Vì sao đáng chú ý:')} {f.why}")
+            if f.severity in ("CRITICAL", "HIGH", "WARN", "SKIP") and f.how_to_check:
+                print(f"             {c('DIM', 'Cách kiểm / xử lý:')} {f.how_to_check}")
+    print()
+
+
+def render_html(findings: list[Finding], meta: dict) -> str:
+    """Sinh file HTML tự chứa hoàn toàn (escape toàn bộ nội dung để chống XSS)."""
+    counts = Counter(f.severity for f in findings)
+    ordered = sort_findings(findings)
+    e = html.escape
+
+    cards_html: list[str] = []
+    for f in ordered:
+        details_html = ""
+        if f.details:
+            li = "".join(f"<li><code>{e(d)}</code></li>" for d in f.details)
+            details_html = f'<ul class="details">{li}</ul>'
+        why_html = f'<p class="meta"><b>Vì sao đáng chú ý:</b> {e(f.why)}</p>' if f.why else ""
+        fix_html = f'<p class="meta"><b>Cách kiểm / xử lý:</b> {e(f.how_to_check)}</p>' if f.how_to_check else ""
+        cards_html.append(
+            f'<article class="card sev-{e(f.severity)}" data-sev="{e(f.severity)}" data-group="{e(f.group)}">'
+            f'<div class="card-head">'
+            f'<span class="badge {e(f.severity)}">{e(f.severity)}</span>'
+            f'<span class="grp">{e(GROUP_TITLES.get(f.group, f.group))}</span>'
+            f'</div>'
+            f'<h3>{e(f.title)}</h3>'
+            f'<p class="summary">{e(f.summary)}</p>'
+            f'{details_html}{why_html}{fix_html}'
+            f'</article>'
+        )
+
+    pills = "".join(
+        f'<button type="button" class="pill {sev}" data-filter="{sev}">{sev} ({counts.get(sev, 0)})</button>'
+        for sev in SEVERITIES
+    )
+
+    return f"""<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sec-Audit Report — {e(meta['hostname'])}</title>
+<style>
+  :root {{
+    --bg:#0d1117; --card:#161b22; --line:#2a313c; --text:#e6edf3; --muted:#8b949e;
+    --crit:#ff4d4f; --high:#ff7875; --warn:#f2b84b; --info:#58a6ff; --ok:#3fb950; --skip:#6e7681;
+  }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; padding:24px; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }}
+  .wrap {{ max-width:1040px; margin:0 auto; }}
+  h1 {{ margin:0 0 6px; font-size:20px; }}
+  .sub {{ color:var(--muted); margin-bottom:18px; font-size:13px; }}
+  .toolbar {{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:18px; }}
+  .pill {{ border:1px solid var(--line); background:var(--card); color:var(--text); padding:6px 12px; border-radius:999px; cursor:pointer; font-size:12px; font-weight:600; }}
+  .pill.active {{ border-color:#58a6ff; background:#1f2d3d; }}
+  .search {{ margin-left:auto; min-width:220px; padding:7px 12px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text); }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-left:4px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:12px; }}
+  .sev-CRITICAL {{ border-left-color:var(--crit); }}
+  .sev-HIGH {{ border-left-color:var(--high); }}
+  .sev-WARN {{ border-left-color:var(--warn); }}
+  .sev-INFO {{ border-left-color:var(--info); }}
+  .sev-OK {{ border-left-color:var(--ok); }}
+  .sev-SKIP {{ border-left-color:var(--skip); }}
+  .card-head {{ display:flex; align-items:center; gap:10px; margin-bottom:6px; }}
+  .badge {{ padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; color:#0d1117; }}
+  .badge.CRITICAL {{ background:var(--crit); color:#fff; }}
+  .badge.HIGH {{ background:var(--high); }}
+  .badge.WARN {{ background:var(--warn); }}
+  .badge.INFO {{ background:var(--info); }}
+  .badge.OK {{ background:var(--ok); }}
+  .badge.SKIP {{ background:var(--skip); color:#fff; }}
+  .grp {{ color:var(--muted); font-size:12px; }}
+  h3 {{ margin:0 0 6px; font-size:15px; }}
+  .summary {{ margin:0 0 8px; }}
+  .meta {{ margin:6px 0 0; color:var(--muted); font-size:13px; }}
+  .meta b {{ color:var(--text); }}
+  .details {{ margin:8px 0; padding-left:18px; }}
+  .details li {{ margin:3px 0; word-break:break-word; }}
+  code {{ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; color:#c9d1d9; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Sec-Audit — Báo cáo Kiểm tra Bảo mật Máy tính</h1>
+  <div class="sub">Máy: {e(meta['hostname'])} · Hệ điều hành: {e(meta['os'])} · Thời gian: {e(meta['generated_at'])} · Chế độ: 100% chỉ đọc (đã che secret)</div>
+  <div class="toolbar">
+    <button type="button" class="pill active" data-filter="ALL">Tất cả ({len(ordered)})</button>
+    {pills}
+    <input class="search" id="q" type="search" placeholder="Lọc theo từ khoá…">
+  </div>
+  <div id="list">{''.join(cards_html)}</div>
+</div>
+<script>
+  const pills = [...document.querySelectorAll('.pill')];
+  const cards = [...document.querySelectorAll('.card')];
+  const q = document.getElementById('q');
+  let active = 'ALL';
+  function apply() {{
+    const needle = q.value.trim().toLowerCase();
+    for (const c of cards) {{
+      const sevOk = active === 'ALL' || c.dataset.sev === active;
+      const textOk = !needle || c.textContent.toLowerCase().includes(needle);
+      c.style.display = sevOk && textOk ? '' : 'none';
+    }}
+  }}
+  for (const p of pills) {{
+    p.addEventListener('click', () => {{
+      active = p.dataset.filter;
+      pills.forEach(x => x.classList.toggle('active', x === p));
+      apply();
+    }});
+  }}
+  q.addEventListener('input', apply);
+</script>
+</body>
+</html>
+"""
+
+
+def _write_private_file(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+
+
+def write_html_report(path: Path, findings: list[Finding], meta: dict) -> None:
+    _write_private_file(path, render_html(findings, meta))
+
+
+def write_json_report(path: Path, findings: list[Finding], meta: dict) -> None:
+    payload = {
+        "meta": meta,
+        "findings": [f.to_dict() for f in sort_findings(findings)],
+    }
+    _write_private_file(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
