@@ -7,11 +7,11 @@
     - Tự động che JWT, API key, token, mật khẩu trước khi hiển thị/xuất báo cáo.
     - Tuyệt đối KHÔNG đọc private key SSH, tệp .pem/.key, Credential Manager hay cookie trình duyệt.
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\sec_audit.ps1
+    .\sec_audit.ps1
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\sec_audit.ps1 -HtmlPath .\sec-report.html -OpenReport
+    .\sec_audit.ps1 -HtmlPath .\sec-report.html -OpenReport
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\sec_audit.ps1 -Fast -Only live,defenses
+    .\sec_audit.ps1 -Fast -Only live,defenses
 #>
 
 [CmdletBinding()]
@@ -203,10 +203,11 @@ function Test-SuspiciousCommand {
     param([string]$Cmd)
     if ([string]::IsNullOrWhiteSpace($Cmd)) { return $null }
     $patterns = @(
-        @{ Name = "win_encoded_or_lolbin"; Sev = "CRITICAL"; Re = '(?i)(?:powershell(?:\.exe)?\s+.*(?:-enc\b|-encodedcommand\b|-w\s+hidden|-windowstyle\s+hidden|downloadstring|frombase64string)|mshta(?:\.exe)?\s+https?://|certutil(?:\.exe)?\s+.*-urlcache|regsvr32(?:\.exe)?\s+.*scrobj\.dll|rundll32(?:\.exe)?\s+javascript:|bitsadmin\s+.*\/transfer)' },
-        @{ Name = "reverse_shell";         Sev = "CRITICAL"; Re = '(?i)(?:ncat|nc\.exe|netcat)\s+.*(?:-e\s+|cmd\.exe|powershell)|Invoke-PowerShellTcp|New-Object\s+System\.Net\.Sockets\.TCPClient' },
-        @{ Name = "pipe_to_shell";         Sev = "CRITICAL"; Re = '(?i)(?:curl|wget|iwr|invoke-webrequest)\b[^\r\n|]{0,200}\|\s*(?:iex|invoke-expression|sh|bash|powershell)' },
-        @{ Name = "temp_path_exec";        Sev = "HIGH";     Re = '(?i)(?:\\temp\\|\\appdata\\local\\temp\\|\\users\\public\\|\\downloads\\|\\\$recycle\.bin\\)' }
+        @{ Name = "hidden_or_encoded_ps"; Sev = "CRITICAL"; Re = '(?i)\bpowershell(?:\.exe)?\s+.*(?:-enc\b|-encodedcommand\b|-w\s+hidden\b|-windowstyle\s+hidden\b)' },
+        @{ Name = "lolbin_remote_fetch";  Sev = "CRITICAL"; Re = '(?i)(?:\bmshta(?:\.exe)?\s+https?://|\bcertutil(?:\.exe)?\s+.*-urlcache\b|\bbitsadmin(?:\.exe)?\s+.*\/transfer\b)' },
+        @{ Name = "netcat_shell";         Sev = "CRITICAL"; Re = '(?i)\b(?:ncat|nc\.exe|netcat)\s+.*(?:-e\s+|cmd\.exe|powershell)' },
+        @{ Name = "pipe_to_shell";        Sev = "CRITICAL"; Re = '(?i)\b(?:curl|wget)\b[^\r\n|]{0,200}\|\s*(?:sh|bash|powershell)\b' },
+        @{ Name = "temp_path_exec";       Sev = "HIGH";     Re = '(?i)(?:\\temp\\|\\appdata\\local\\temp\\|\\users\\public\\|\\downloads\\|\\\$recycle\.bin\\)' }
     )
     foreach ($p in $patterns) {
         if ($Cmd -match $p.Re) {
