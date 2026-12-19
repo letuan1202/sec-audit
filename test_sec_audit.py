@@ -31,10 +31,11 @@ class TestSecretSafety(unittest.TestCase):
         jwt = ".".join(["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"])
         fake_ant = "sk-ant-" + "api03-" + "abcdef1234567890abcdef"
         fake_gh = "ghp_" + "1234567890abcdefghij1234567890"
+        fake_password = "myStrong" + "Pass99"
         sample = (
             f"Authorization: Bearer super_secret_bearer_token_123456 "
             f"jwt={jwt} api_key={fake_ant} "
-            f"gh={fake_gh} password=myStrongPass99 "
+            f"gh={fake_gh} password={fake_password} "
             f"https://admin:hunter2pass@example.com/path"
         )
         redacted = redact_text(sample)
@@ -43,7 +44,7 @@ class TestSecretSafety(unittest.TestCase):
             "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
             fake_ant,
             fake_gh,
-            "myStrongPass99",
+            fake_password,
             "hunter2pass",
         ):
             self.assertNotIn(leak, redacted)

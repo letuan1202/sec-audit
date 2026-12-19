@@ -6,19 +6,21 @@ import html
 import json
 import os
 import platform
+import re
 import socket
-import sys
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from checks import Finding, SEVERITIES, SEVERITY_RANK
+from checks import Finding, SEVERITIES, SEVERITY_RANK, redact_text
 
 GROUP_TITLES = {
     "live": "1. Tiến trình & Kết nối mạng đang sống",
     "persistence": "2. Điểm bám trụ, Tự khởi động & Cửa hậu",
     "tools": "3. Độ sạch App, CLI Tools, Extension & AI/MCP",
     "defenses": "4. Lá chắn Hệ điều hành, Quyền nhạy cảm & Vệ sinh tệp",
+    "dev": "5. Thông tin đăng nhập và lịch sử Git tại máy",
+    "github": "6. Tài khoản và repo GitHub",
 }
 
 ANSI = {
@@ -37,8 +39,8 @@ ANSI = {
 def build_metadata() -> dict:
     return {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "hostname": socket.gethostname(),
-        "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
+        "hostname": redact_text(socket.gethostname()),
+        "os": redact_text(f"{platform.system()} {platform.release()} ({platform.machine()})"),
         "python": platform.python_version(),
     }
 
@@ -61,17 +63,19 @@ def print_terminal(
 
     counts = Counter(f.severity for f in findings)
     print()
-    print(c("BOLD", "=== SEC-AUDIT — KIỂM TRA BẢO MẬT & SĂN DẤU HIỆU LẠ ==="))
+    print(c("BOLD", "=== SEC-AUDIT — KIỂM TRA BẢO MẬT ==="))
     print(c("DIM", f"Máy: {meta['hostname']} | Hệ điều hành: {meta['os']} | Thời gian: {meta['generated_at']}"))
     bar = "  ".join(f"{c(sev, sev)}: {counts.get(sev, 0)}" for sev in SEVERITIES)
     print(f"Tổng hợp: {bar}")
+    if counts["SKIP"]:
+        print("Có mục chưa kiểm tra được. Xem các dòng SKIP để biết phạm vi đã bỏ qua.")
     print("-" * 78)
 
     by_group: dict[str, list[Finding]] = {}
     for f in sort_findings(findings):
         by_group.setdefault(f.group, []).append(f)
 
-    for group_key in ("live", "persistence", "tools", "defenses"):
+    for group_key in GROUP_TITLES:
         items = by_group.get(group_key)
         if not items:
             continue
@@ -81,20 +85,28 @@ def print_terminal(
             tag = c(f.severity, f"[{f.severity:<8}]")
             print(f"  {tag} {c('BOLD', f.title)}")
             print(f"             {f.summary}")
-            show_details = f.severity in ("CRITICAL", "HIGH", "WARN") or verbose
+            show_details = f.severity in ("CRITICAL", "HIGH", "WARN", "SKIP") or verbose or f.id in ("gh.visibility", "gh.manual")
             if show_details and f.details:
-                shown = f.details if verbose else f.details[:max_term_details]
+                shown = f.details if verbose or f.id == "gh.manual" else f.details[:max_term_details]
                 for line in shown:
                     print(c("DIM", f"               • {line}"))
                 hidden = len(f.details) - len(shown)
                 if hidden > 0:
                     print(c("DIM", f"               ... (+{hidden} mục nữa — xem đầy đủ trong báo cáo HTML hoặc chạy --verbose)"))
-            if f.severity in ("CRITICAL", "HIGH", "WARN") and f.how_to_check:
+            if f.severity in ("CRITICAL", "HIGH", "WARN", "SKIP") and f.how_to_check:
                 print(f"             {c('DIM', 'Cách xử lý:')} {f.how_to_check}")
             if f.severity in ("CRITICAL", "HIGH", "WARN") and f.fix_cmds:
                 for cmd in (f.fix_cmds if verbose else f.fix_cmds[:2]):
                     print(f"             {c('INFO', '$')} {cmd}")
     print()
+
+
+def _detail_html(finding: Finding, detail: str) -> str:
+    if finding.id == "gh.manual":
+        label, sep, link = detail.partition(" · ")
+        if sep and re.fullmatch(r"https://github\.com/settings/[a-z/-]+", link):
+            return f'<a href="{link}" target="_blank" rel="noopener noreferrer">{html.escape(label)} ↗</a>'
+    return f"<code>{html.escape(detail)}</code>"
 
 
 def render_html(findings: list[Finding], meta: dict) -> str:
@@ -107,7 +119,7 @@ def render_html(findings: list[Finding], meta: dict) -> str:
     for f in ordered:
         details_html = ""
         if f.details:
-            li = "".join(f"<li><code>{e(d)}</code></li>" for d in f.details)
+            li = "".join(f"<li>{_detail_html(f, d)}</li>" for d in f.details)
             ul = f'<ul class="details">{li}</ul>'
             # Thu gọn sẵn mục INFO/OK hoặc danh sách dài (> 6 dòng) cho thoáng mắt
             if f.severity in ("INFO", "OK") or len(f.details) > 6:
@@ -168,7 +180,7 @@ def render_html(findings: list[Finding], meta: dict) -> str:
   .pill {{ border:1px solid var(--line); background:var(--card); color:var(--text); padding:6px 12px; border-radius:999px; cursor:pointer; font-size:12px; font-weight:600; }}
   .pill.active {{ border-color:#58a6ff; background:#1f2d3d; }}
   .search {{ margin-left:auto; min-width:220px; padding:7px 12px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text); }}
-  .card {{ background:var(--card); border:1px solid var(--line); border-left:4px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:12px; }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-left:4px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:12px; overflow-wrap:anywhere; }}
   .sev-CRITICAL {{ border-left-color:var(--crit); }}
   .sev-HIGH {{ border-left-color:var(--high); }}
   .sev-WARN {{ border-left-color:var(--warn); }}
@@ -191,6 +203,7 @@ def render_html(findings: list[Finding], meta: dict) -> str:
   .fold {{ margin:8px 0; }}
   .fold summary {{ cursor:pointer; color:var(--info); font-size:13px; user-select:none; }}
   .details {{ margin:8px 0; padding-left:18px; }}
+  .details a {{ color:var(--info); }}
   .details li {{ margin:3px 0; word-break:break-word; }}
   .cmd-box {{ margin-top:10px; padding:10px 12px; border-radius:8px; background:#0b0f14; border:1px solid var(--line); }}
   .cmd-label {{ font-size:12px; color:var(--muted); margin-bottom:6px; }}
@@ -205,26 +218,33 @@ def render_html(findings: list[Finding], meta: dict) -> str:
 <body>
 <div class="wrap">
   <h1>Sec-Audit — Báo cáo Kiểm tra Bảo mật Máy tính</h1>
-  <div class="sub">Máy: {e(meta['hostname'])} · Hệ điều hành: {e(meta['os'])} · Thời gian: {e(meta['generated_at'])} · Chế độ: 100% chỉ đọc (đã che secret)</div>
+  <div class="sub">{e(meta['hostname'])} · {e(meta['os'])} · {e(meta['generated_at'])}<br>
+  Báo cáo có thể chứa tên máy, tài khoản, địa chỉ mạng và đường dẫn. Kiểm tra kỹ trước khi chia sẻ.</div>
   <div class="toolbar">
     <button type="button" class="pill active" data-filter="ALL">Tất cả ({len(ordered)})</button>
     {pills}
-    <input class="search" id="q" type="search" placeholder="Lọc theo từ khoá…">
+    <input class="search" id="q" type="search" aria-label="Tìm trong báo cáo" placeholder="Lọc theo từ khoá…">
   </div>
+  <div id="results" class="sub" role="status" aria-live="polite"></div>
   <div id="list">{''.join(cards_html)}</div>
 </div>
 <script>
   const pills = [...document.querySelectorAll('.pill')];
   const cards = [...document.querySelectorAll('.card')];
   const q = document.getElementById('q');
+  const results = document.getElementById('results');
   let active = 'ALL';
   function apply() {{
     const needle = q.value.trim().toLowerCase();
+    let shown = 0;
     for (const c of cards) {{
       const sevOk = active === 'ALL' || c.dataset.sev === active;
       const textOk = !needle || c.textContent.toLowerCase().includes(needle);
       c.style.display = sevOk && textOk ? '' : 'none';
+      if (sevOk && textOk) shown++;
     }}
+    results.textContent = shown ? 'Hiển thị ' + shown + ' / ' + cards.length + ' mục' : 'Không có mục phù hợp. Hãy đổi bộ lọc hoặc từ khoá.';
+    for (const p of pills) p.setAttribute('aria-pressed', String(p.dataset.filter === active));
   }}
   for (const p of pills) {{
     p.addEventListener('click', () => {{
@@ -234,6 +254,7 @@ def render_html(findings: list[Finding], meta: dict) -> str:
     }});
   }}
   q.addEventListener('input', apply);
+  apply();
 
   async function copyText(text) {{
     try {{
@@ -274,17 +295,11 @@ def render_html(findings: list[Finding], meta: dict) -> str:
 
 
 def _write_private_file(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-    else:
-        path.write_text(content, encoding="utf-8")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Tạo độc quyền để không ghi đè báo cáo khác hoặc đi theo liên kết có sẵn.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
 
 
 def write_html_report(path: Path, findings: list[Finding], meta: dict) -> None:

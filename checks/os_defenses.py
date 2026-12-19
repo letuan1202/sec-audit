@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import stat
+from contextlib import closing
 from pathlib import Path
 
 from . import (
@@ -20,6 +21,7 @@ from . import (
     safe_exists,
     safe_is_file,
     safe_iterdir,
+    safe_read_text_status,
     shorten_home,
 )
 
@@ -58,8 +60,8 @@ def _check_mac_core_defenses() -> list[Finding]:
             how_to_check="Bật lại bằng lệnh bên dưới hoặc tại System Settings → Privacy & Security.",
             fix_cmds=["sudo spctl --master-enable"],
         ))
-    elif msg:
-        findings.append(Finding("def.mac_gatekeeper", GROUP, "Gatekeeper", "SKIP", f"Không kiểm được trạng thái Gatekeeper: {msg}"))
+    else:
+        findings.append(Finding("def.mac_gatekeeper", GROUP, "Gatekeeper", "SKIP", "Không xác định được trạng thái Gatekeeper."))
 
     # 3. FileVault
     code, out, err = run_cmd(["fdesetup", "status"], timeout=6)
@@ -72,8 +74,8 @@ def _check_mac_core_defenses() -> list[Finding]:
             why="Nếu mất máy, dữ liệu trên ổ chưa mã hoá có thể bị đọc trực tiếp.",
             how_to_check="Bật tại System Settings → Privacy & Security → FileVault.",
         ))
-    elif msg:
-        findings.append(Finding("def.mac_filevault", GROUP, "FileVault (mã hoá ổ đĩa)", "SKIP", f"Không đọc được trạng thái FileVault: {msg}"))
+    else:
+        findings.append(Finding("def.mac_filevault", GROUP, "FileVault (mã hoá ổ đĩa)", "SKIP", "Không xác định được trạng thái FileVault."))
 
     # 4. Application Firewall + Stealth Mode
     fw = "/usr/libexec/ApplicationFirewall/socketfilterfw"
@@ -139,11 +141,9 @@ def _check_mac_core_defenses() -> list[Finding]:
             if re.search(rf"{key}\s*:\s*1\b", out):
                 active_proxies.append(key)
         if active_proxies:
-            proxy_lines = [l.strip() for l in out.splitlines() if any(k in l for k in ("Proxy", "Port", "AutoConfig", "Enable"))]
             findings.append(Finding(
                 "def.proxy", GROUP, "Đang bật Proxy hệ thống", "WARN",
                 f"Phát hiện proxy đang bật: {', '.join(active_proxies)}.",
-                details=limit_list(proxy_lines, 15),
                 why="Mã độc/adware hay bật proxy ẩn để nghe lén lưu lượng web; nếu là VPN/Charles/Proxyman bạn tự bật thì bình thường.",
                 how_to_check="Kiểm tra tại System Settings → Network → Wi-Fi → Details → Proxies.",
             ))
@@ -158,7 +158,7 @@ def _check_mac_core_defenses() -> list[Finding]:
         findings.append(Finding(
             "def.mac_mdm", GROUP, "Hồ sơ quản lý thiết bị (MDM / Profile)",
             "INFO" if enrolled else "OK",
-            " · ".join(l.strip() for l in msg.splitlines() if l.strip()),
+            "Có đăng ký quản lý thiết bị." if enrolled else "Không thấy thông báo đã đăng ký quản lý thiết bị.",
             why="Profile MDM có quyền cài chứng chỉ CA gốc hoặc cấu hình từ xa; máy cá nhân không thuộc quản lý công ty thường không có MDM.",
             how_to_check="Xem chi tiết tại System Settings → General → Device Management (hoặc Profiles).",
         ))
@@ -192,15 +192,13 @@ def _check_mac_core_defenses() -> list[Finding]:
         if not safe_exists(db_path):
             continue
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
-            tcc_readable = True
-            cur = conn.cursor()
             q = "SELECT service, client FROM access WHERE auth_value = 2 AND service IN ({})".format(
                 ",".join("?" for _ in tcc_services)
             )
-            for service, client in cur.execute(q, list(tcc_services.keys())):
-                tcc_grants.append(f"[{tcc_services.get(service, service)}] {client}")
-            conn.close()
+            with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+                for service, client in conn.execute(q, list(tcc_services)):
+                    tcc_grants.append(f"[{tcc_services.get(service, service)}] {client}")
+                tcc_readable = True
         except (sqlite3.Error, OSError):
             continue
 
@@ -242,6 +240,7 @@ def _check_win_core_defenses() -> list[Finding]:
         SigAge=$def.AntivirusSignatureAge
       }
       Exclusions=@{
+        Readable=($null -ne $pref)
         Paths=@($pref.ExclusionPath | Where-Object { $_ })
         Procs=@($pref.ExclusionProcess | Where-Object { $_ })
         Exts=@($pref.ExclusionExtension | Where-Object { $_ })
@@ -249,14 +248,14 @@ def _check_win_core_defenses() -> list[Finding]:
       Firewall=$fw
       UAC=$uac
       RDPDenied=$rdp
-      Proxy=@{ Enable=$proxy.ProxyEnable; Server=$proxy.ProxyServer; PAC=$proxy.AutoConfigURL }
+      Proxy=@{ Readable=($null -ne $proxy); Enable=$proxy.ProxyEnable; PAC=[bool]$proxy.AutoConfigURL }
       Admins=@($admins)
       BitLocker=$bl
     } | ConvertTo-Json -Depth 4 -Compress
     """
-    code, out, err = run_powershell(ps, timeout=25)
+    code, out, _ = run_powershell(ps, timeout=25)
     if code != 0 or not out.strip():
-        return [Finding("def.win", GROUP, "Lá chắn hệ thống Windows", "SKIP", f"Không kiểm được cấu hình Windows: {err.strip()}")]
+        return [Finding("def.win", GROUP, "Lá chắn hệ thống Windows", "SKIP", f"Không kiểm được cấu hình Windows (mã {code}).")]
 
     try:
         data = json.loads(out)
@@ -281,7 +280,10 @@ def _check_win_core_defenses() -> list[Finding]:
             f"RealTime=BẬT, TamperProtection={d.get('Tamper')}, chữ ký virus cách đây {sig_age} ngày.",
         ))
 
-    # 2. Defender Exclusions (mã độc cực hay thêm mình vào đây!)
+    else:
+        findings.append(Finding("def.win_defender", GROUP, "Windows Defender", "SKIP", "Không đọc được trạng thái bảo vệ theo thời gian thực."))
+
+    # 2. Defender Exclusions
     excl = data.get("Exclusions") or {}
     excl_items = (
         [f"[Path] {x}" for x in (excl.get("Paths") or [])]
@@ -296,8 +298,10 @@ def _check_win_core_defenses() -> list[Finding]:
             why="Mã độc Windows cực hay tự thêm thư mục (vd C:\\Users\\Public, %TEMP%, ổ C:\\) hoặc file .exe vào Defender Exclusions để tránh bị diệt.",
             how_to_check="Mở Windows Security → Virus & threat protection → Manage settings → Exclusions và xoá ngay mục lạ.",
         ))
+    elif excl.get("Readable"):
+        findings.append(Finding("def.win_exclusions", GROUP, "Windows Defender Exclusions", "OK", "Không thấy mục loại trừ trong dữ liệu trả về."))
     else:
-        findings.append(Finding("def.win_exclusions", GROUP, "Windows Defender Exclusions", "OK", "Không có mục loại trừ nào (hoặc cần quyền Admin để xem nếu bị ẩn)."))
+        findings.append(Finding("def.win_exclusions", GROUP, "Windows Defender Exclusions", "SKIP", "Không đọc được danh sách loại trừ."))
 
     # 3. Firewall
     fws = data.get("Firewall") or []
@@ -311,14 +315,18 @@ def _check_win_core_defenses() -> list[Finding]:
             how_to_check="Bật lại tại Windows Security → Firewall & network protection hoặc chạy lệnh PowerShell (Admin) bên dưới.",
             fix_cmds=["Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True"],
         ))
-    elif fws:
-        findings.append(Finding("def.win_fw", GROUP, "Windows Firewall", "OK", "Cả 3 profile tường lửa đều đang BẬT."))
+    elif fws and all(x.get("Enabled") in (True, 1) for x in fws):
+        findings.append(Finding("def.win_fw", GROUP, "Windows Firewall", "OK", f"Tường lửa bật trên {len(fws)} cấu hình đã đọc."))
+    else:
+        findings.append(Finding("def.win_fw", GROUP, "Windows Firewall", "SKIP", "Chưa xác định trạng thái tường lửa."))
 
     # 4. UAC
     if data.get("UAC") == 0:
         findings.append(Finding("def.win_uac", GROUP, "UAC (User Account Control) đang TẮT", "HIGH", "EnableLUA = 0 — mọi ứng dụng tự động có quyền cao mà không hỏi."))
-    else:
+    elif data.get("UAC") == 1:
         findings.append(Finding("def.win_uac", GROUP, "UAC (User Account Control)", "OK", "UAC đang BẬT."))
+    else:
+        findings.append(Finding("def.win_uac", GROUP, "UAC (User Account Control)", "SKIP", "Chưa xác định trạng thái UAC."))
 
     # 5. RDP
     if data.get("RDPDenied") == 0:
@@ -328,15 +336,19 @@ def _check_win_core_defenses() -> list[Finding]:
             how_to_check="Tắt tại Settings → System → Remote Desktop hoặc chạy lệnh PowerShell (Admin) bên dưới.",
             fix_cmds=["Set-ItemProperty -Path 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' -Name 'fDenyTSConnections' -Value 1"],
         ))
-    else:
+    elif data.get("RDPDenied") == 1:
         findings.append(Finding("def.win_rdp", GROUP, "Remote Desktop (RDP)", "OK", "RDP đang TẮT."))
+    else:
+        findings.append(Finding("def.win_rdp", GROUP, "Remote Desktop (RDP)", "SKIP", "Chưa xác định trạng thái RDP."))
 
     # 6. Proxy
     prx = data.get("Proxy") or {}
     if prx.get("Enable") == 1 or prx.get("PAC"):
-        findings.append(Finding("def.proxy", GROUP, "Đang bật Proxy hệ thống", "WARN", f"ProxyServer={prx.get('Server')}, PAC={prx.get('PAC')}", why="Kiểm tra xem có phải proxy bạn tự cài không để tránh bị nghe lén HTTP/HTTPS."))
-    else:
+        findings.append(Finding("def.proxy", GROUP, "Đang bật Proxy hệ thống", "WARN", "Có cấu hình proxy hoặc tập lệnh PAC.", why="Xác nhận cấu hình do bạn hoặc quản trị viên thiết lập."))
+    elif prx.get("Readable"):
         findings.append(Finding("def.proxy", GROUP, "Cấu hình Proxy hệ thống", "OK", "Không có proxy hệ thống."))
+    else:
+        findings.append(Finding("def.proxy", GROUP, "Cấu hình Proxy hệ thống", "SKIP", "Không đọc được cấu hình proxy."))
 
     # 7. BitLocker
     bl = data.get("BitLocker")
@@ -354,6 +366,53 @@ def _check_win_core_defenses() -> list[Finding]:
         findings.append(Finding("def.admins", GROUP, "Tài khoản nhóm Administrators", "INFO", f"Thành viên ({len(admins)}): {', '.join(str(a) for a in admins)}"))
 
     return findings
+
+
+def _check_tls_environment() -> Finding:
+    """Chỉ kiểm tra biến có ảnh hưởng đến phiên chạy hiện tại."""
+    names = []
+    if os.environ.get("NODE_TLS_REJECT_UNAUTHORIZED") == "0":
+        names.append("NODE_TLS_REJECT_UNAUTHORIZED")
+    # Git kiểm tra sự hiện diện của biến, kể cả khi giá trị là "false".
+    if "GIT_SSL_NO_VERIFY" in os.environ:
+        names.append("GIT_SSL_NO_VERIFY")
+    if not names:
+        return Finding(
+            "def.tls_env", GROUP, "Xác minh HTTPS của Node.js và Git", "OK",
+            "Không thấy biến tắt xác minh HTTPS của Node.js hoặc Git trong phiên này.",
+        )
+    return Finding(
+        "def.tls_env", GROUP, "Phiên hiện tại có thể bỏ qua xác minh HTTPS", "HIGH",
+        "Phát hiện biến môi trường làm yếu kiểm tra chứng chỉ máy chủ.",
+        details=names,
+        why="Ứng dụng kế thừa biến này có thể gửi dữ liệu đăng nhập đến máy chủ giả mạo.",
+        how_to_check="Kiểm tra cấu hình terminal và IDE. Gỡ biến trong phiên đang dùng và chạy lại. Nếu cần CA nội bộ, hãy dùng chứng chỉ do đơn vị quản trị cung cấp.",
+        fix_cmds=[f"Remove-Item Env:{key}" if IS_WIN else f"unset {key}" for key in names],
+    )
+
+
+def _check_ssh_forwarding() -> list[Finding]:
+    """Chỉ xem chỉ thị tĩnh trong config cá nhân. Không chạy SSH, Match exec hay Include."""
+    config, blocked = safe_read_text_status(HOME / ".ssh" / "config")
+    title = "Chuyển tiếp SSH agent"
+    if blocked:
+        return [Finding("def.ssh_forward", GROUP, title, "SKIP", "Không thể kiểm tra ~/.ssh/config.")]
+    if config is None:
+        return []
+    lines = []
+    for number, line in enumerate(config.splitlines(), 1):
+        value = re.match(r"^\s*ForwardAgent(?:\s*=\s*|\s+)([^#\s]+)", line, re.I)
+        if value and value[1].strip('"').lower() != "no":
+            lines.append(f"~/.ssh/config · dòng {number}")
+    if not lines:
+        return []
+    return [Finding(
+        "def.ssh_forward", GROUP, title, "WARN",
+        "Có cấu hình ForwardAgent cần xem lại. Hiệu lực tuỳ Host, Match và thứ tự cấu hình.",
+        details=lines,
+        why="Khi chuyển tiếp agent, người có quyền trên máy đích có thể yêu cầu agent ký trong thời gian kết nối.",
+        how_to_check="Xác nhận từng máy cần chuyển tiếp. Tránh bật cho mọi máy. Kiểm tra riêng các tệp Include nếu có.",
+    )]
 
 
 def _check_ssh_permissions_and_exposed_files() -> list[Finding]:
@@ -396,17 +455,11 @@ def _check_ssh_permissions_and_exposed_files() -> list[Finding]:
                 pass
 
         if bad_perms:
-            chmod_cmds: list[str] = []
-            for item in bad_perms:
-                target_path = item.split(" đang để quyền", 1)[0].strip()
-                mode_str = "700" if target_path == "~/.ssh" else "600"
-                chmod_cmds.append(f"chmod {mode_str} {target_path}")
             findings.append(Finding(
                 "def.file_perms", GROUP, "Quyền thư mục SSH / tệp credential quá mở", "WARN",
-                f"Có {len(bad_perms)} đường dẫn nhạy cảm đang cho phép group/others đọc.",
+                f"Có {len(bad_perms)} đường dẫn nhạy cảm cấp quyền cho nhóm hoặc người khác.",
                 details=bad_perms,
-                how_to_check="Chạy lệnh bên dưới để thu hẹp quyền về riêng chủ sở hữu.",
-                fix_cmds=chmod_cmds[:8],
+                how_to_check="Kiểm tra chủ sở hữu và quyền từng đường dẫn. Chỉ chủ sở hữu nên có quyền truy cập thư mục SSH và các tệp riêng tư.",
             ))
         elif perm_blocked:
             findings.append(Finding(
@@ -456,7 +509,7 @@ def _check_ssh_permissions_and_exposed_files() -> list[Finding]:
 
 def run(fast: bool = False) -> list[Finding]:
     _ = fast
-    findings: list[Finding] = []
+    findings = [_check_tls_environment(), *_check_ssh_forwarding()]
     if IS_MAC:
         findings.extend(_check_mac_core_defenses())
     elif IS_WIN:

@@ -19,7 +19,6 @@ from . import (
     IS_MAC,
     IS_WIN,
     limit_list,
-    redact_text,
     run_cmd,
     run_powershell,
     safe_is_dir,
@@ -64,10 +63,16 @@ def classify_extension_manifest(manifest: dict) -> tuple[str, list[str]]:
             sev = level
 
     update_url = str(manifest.get("update_url") or "")
-    update_host = urllib.parse.urlparse(update_url).hostname or "" if update_url else ""
-    sideloaded = not update_url or not any(update_host.endswith(h) for h in TRUSTED_UPDATE_HOSTS)
-    if sideloaded:
-        bump("WARN", "cài ngoài Store chính chủ" if not update_url else f"update_url lạ ({update_host})")
+    try:
+        u = urllib.parse.urlsplit(update_url)
+        known_update = (
+            u.scheme == "https" and u.hostname in TRUSTED_UPDATE_HOSTS
+            and u.username is None and u.port in (None, 443)
+        )
+    except ValueError:
+        known_update = False
+    if not known_update:
+        bump("WARN", "chưa xác minh được nguồn cập nhật")
 
     hi = sorted(perms & HIGH_RISK_PERMS)
     if hi:
@@ -75,7 +80,7 @@ def classify_extension_manifest(manifest: dict) -> tuple[str, list[str]]:
 
     med = sorted(perms & MED_RISK_PERMS)
     if med and has_broad_host:
-        bump("HIGH" if sideloaded else "WARN", f"quyền nhạy cảm ({', '.join(med)}) trên mọi trang web")
+        bump("WARN" if known_update else "HIGH", f"quyền nhạy cảm ({', '.join(med)}) trên mọi trang web")
     elif med:
         bump("INFO", f"quyền nhạy cảm: {', '.join(med)}")
 
@@ -93,6 +98,8 @@ def _resolve_ext_name(ver_dir: Path, raw_name: str) -> str:
             continue
         try:
             data = json.loads(text)
+            if not isinstance(data, dict):
+                continue
             for k, v in data.items():
                 if k.lower() == key.lower() and isinstance(v, dict) and v.get("message"):
                     return str(v["message"])
@@ -126,13 +133,12 @@ def _check_browser_extensions() -> list[Finding]:
     risky_high: list[str] = []
     risky_warn: list[str] = []
     total = 0
-    seen: set[tuple[str, str]] = set()
-    permission_blocked = False
+    skipped = 0
 
     for browser, root in _browser_roots():
         root_entries, blocked = safe_iterdir(root)
         if blocked:
-            permission_blocked = True
+            skipped += 1
             continue
         profiles = [p for p in root_entries if safe_is_dir(p) and (p.name == "Default" or p.name.startswith("Profile "))]
 
@@ -140,28 +146,32 @@ def _check_browser_extensions() -> list[Finding]:
             ext_root = prof / "Extensions"
             ext_dirs, ext_blocked = safe_iterdir(ext_root)
             if ext_blocked:
-                permission_blocked = True
+                skipped += 1
                 continue
             for ext_dir in ext_dirs:
                 if not safe_is_dir(ext_dir) or ext_dir.name == "Temp":
                     continue
-                if (browser, ext_dir.name) in seen:
+                # Mỗi hồ sơ có thể cài phiên bản và quyền khác nhau.
+                ver_entries, blocked = safe_iterdir(ext_dir)
+                versions = [v for v in ver_entries if safe_is_dir(v)]
+                if blocked or not versions:
+                    skipped += 1
                     continue
-                # Lấy phiên bản mới nhất
-                ver_entries, _ = safe_iterdir(ext_dir)
-                versions = sorted([v for v in ver_entries if safe_is_dir(v)], key=lambda p: p.name, reverse=True)
-                if not versions:
-                    continue
-                ver_dir = versions[0]
-                manifest_text = safe_read_text(ver_dir / "manifest.json")
+                ver_dir = max(versions, key=lambda v: tuple(int(n) for n in re.findall(r"\d+", v.name)))
+                manifest_text = safe_read_text(ver_dir / "manifest.json", max_bytes=1_048_576)
                 if not manifest_text:
+                    skipped += 1
                     continue
                 try:
                     manifest = json.loads(manifest_text)
+                    if not isinstance(manifest, dict) or any(
+                        not isinstance(manifest.get(field, []), list) for field in ("permissions", "host_permissions")
+                    ):
+                        raise ValueError("manifest")
                 except ValueError:
+                    skipped += 1
                     continue
 
-                seen.add((browser, ext_dir.name))
                 total += 1
                 name = _resolve_ext_name(ver_dir, str(manifest.get("name") or ext_dir.name))
                 sev, reasons = classify_extension_manifest(manifest)
@@ -171,14 +181,18 @@ def _check_browser_extensions() -> list[Finding]:
                 elif sev == "WARN":
                     risky_warn.append(row)
 
-    if total == 0 and permission_blocked:
-        return [Finding("tools.browser_ext", GROUP, "Extension trình duyệt", "SKIP", "Không có quyền đọc thư mục trình duyệt (chạy ngoài sandbox hoặc cấp quyền đọc).")]
+    incomplete = []
+    if skipped:
+        incomplete.append(Finding(
+            "tools.browser_ext_incomplete", GROUP, "Chưa đọc đủ extension trình duyệt", "SKIP",
+            f"Đã kiểm tra {total} bản cài. Có {skipped} thư mục hoặc manifest chưa kiểm tra được.",
+        ))
 
     if risky_high:
-        return [Finding(
+        return incomplete + [Finding(
             id="tools.browser_ext",
             group=GROUP,
-            title="Extension trình duyệt có quyền rất cao hoặc cài ngoài Store",
+            title="Extension trình duyệt có quyền rất cao",
             severity="HIGH",
             summary=f"Quét {total} extension: {len(risky_high)} mức CAO, {len(risky_warn)} mức CẢNH BÁO.",
             details=limit_list(risky_high + risky_warn, 25),
@@ -186,17 +200,17 @@ def _check_browser_extensions() -> list[Finding]:
             how_to_check="Mở `chrome://extensions` (hoặc `edge://extensions`), rà từng extension trong danh sách và gỡ bỏ ngay cái nào không nhận ra.",
         )]
     if risky_warn:
-        return [Finding(
+        return incomplete + [Finding(
             id="tools.browser_ext",
             group=GROUP,
-            title="Extension trình duyệt có quyền rộng / cài ngoài Store",
+            title="Extension trình duyệt có quyền rộng hoặc nguồn cập nhật chưa rõ",
             severity="WARN",
             summary=f"Quét {total} extension: không có mức CAO, có {len(risky_warn)} mục cần rà lại.",
             details=limit_list(risky_warn, 25),
             why="Extension đọc cookie/clipboard trên mọi trang web dễ bị lợi dụng nếu tác giả bán lại extension cho bên thứ 3.",
             how_to_check="Mở `chrome://extensions` để giới hạn 'Site access' về 'On click' hoặc gỡ cái không dùng.",
         )]
-    return [Finding("tools.browser_ext", GROUP, "Extension trình duyệt", "OK", f"Đã quét {total} extension trình duyệt: không thấy cái nào có quyền quá nhạy cảm hoặc cài ngoài Store.")]
+    return incomplete or [Finding("tools.browser_ext", GROUP, "Extension trình duyệt", "OK", f"Đã xem {total} bản cài. Không thấy quyền hoặc nguồn cập nhật ở mức cảnh báo.")]
 
 
 def _check_ide_extensions() -> list[Finding]:
@@ -275,10 +289,8 @@ def _check_apps_and_cli_mac(fast: bool) -> list[Finding]:
                     cli_custom.append(label)
                     # Nếu là script nhỏ (<= 64KB), rà mẫu lệnh nguy hiểm
                     if size <= 65_536:
-                        with p.open("rb") as f:
-                            head = f.read(2)
-                        if head == b"#!":
-                            txt = safe_read_text(p, max_bytes=65_536) or ""
+                        txt = safe_read_text(p, max_bytes=65_536) or ""
+                        if txt.startswith("#!"):
                             for pat_name, pat, _ in SUSPICIOUS_CMD_PATTERNS:
                                 if pat.search(txt):
                                     cli_suspicious.append(f"{shorten_home(p)} (khớp {pat_name})")
@@ -317,33 +329,46 @@ def _check_apps_and_cli_mac(fast: bool) -> list[Finding]:
     app_dirs = [Path("/Applications"), HOME / "Applications"]
     bad_apps: list[str] = []
     adhoc_apps: list[str] = []
+    unchecked: list[str] = []
     checked = 0
     for adir in app_dirs:
-        raw_apps, _ = safe_iterdir(adir)
+        raw_apps, blocked = safe_iterdir(adir)
+        if blocked:
+            unchecked.append(shorten_home(adir))
+            continue
         apps = sorted([p for p in raw_apps if p.suffix == ".app"])
         for app in apps:
+            code, _, _ = run_cmd(["codesign", "-v", str(app)], timeout=8)
+            if code in (124, 127):
+                unchecked.append(shorten_home(app))
+                continue
             checked += 1
-            code, _, err = run_cmd(["codesign", "-v", str(app)], timeout=8)
             if code != 0:
-                reason = (err.strip().splitlines()[-1] if err.strip() else "invalid signature")[:120]
-                bad_apps.append(f"{shorten_home(app)} — {reason}")
+                bad_apps.append(f"{shorten_home(app)} · codesign trả mã {code}")
                 continue
             code2, _, err2 = run_cmd(["codesign", "-dv", str(app)], timeout=5)
-            if code2 == 0 and "Signature=adhoc" in err2:
+            if code2 != 0:
+                unchecked.append(shorten_home(app))
+            elif "Signature=adhoc" in err2:
                 adhoc_apps.append(f"{shorten_home(app)} (chữ ký ad-hoc, không có chứng chỉ Developer ID)")
 
+    if unchecked:
+        findings.append(Finding(
+            "tools.app_codesign_incomplete", GROUP, "Chưa kiểm tra đủ chữ ký số", "SKIP",
+            "Không đọc được thư mục hoặc chưa chạy xong codesign cho các mục sau.",
+            details=limit_list(unchecked),
+        ))
+
     if bad_apps:
-        first_app = bad_apps[0].split(" — ", 1)[0]
         findings.append(Finding(
             id="tools.app_codesign",
             group=GROUP,
-            title="Ứng dụng có chữ ký số bị lỗi / bị chỉnh sửa",
+            title="Ứng dụng không qua bước kiểm tra chữ ký số",
             severity="HIGH",
             summary=f"Kiểm tra {checked} app: {len(bad_apps)} app lỗi chữ ký số, {len(adhoc_apps)} app ký ad-hoc.",
             details=limit_list(bad_apps + adhoc_apps, 25),
             why="App bị hỏng chữ ký số có thể là bản crack/đã bị chỉnh sửa mã thực thi sau khi ký — nguồn lây infostealer phổ biến nhất trên macOS.",
             how_to_check="Kiểm chi tiết chữ ký từng app bên dưới; gỡ và tải lại từ trang chủ nếu không phải app tự build hoặc game tự cập nhật.",
-            fix_cmds=[f'codesign -dv --verbose=2 "{first_app}"'],
         ))
     elif adhoc_apps:
         findings.append(Finding(
@@ -355,7 +380,7 @@ def _check_apps_and_cli_mac(fast: bool) -> list[Finding]:
             details=limit_list(adhoc_apps, 20),
             how_to_check="Xác nhận các app này là công cụ mã nguồn mở bạn chủ động cài (vd từ GitHub/Homebrew).",
         ))
-    else:
+    elif not unchecked:
         findings.append(Finding("tools.app_codesign", GROUP, "Chữ ký số ứng dụng (/Applications)", "OK", f"Toàn bộ {checked} ứng dụng đều có chữ ký số hợp lệ."))
 
     return findings
@@ -375,9 +400,9 @@ def _check_apps_win(fast: bool) -> list[Finding]:
     }
     $res | ConvertTo-Json -Depth 3 -Compress
     """
-    code, out, err = run_powershell(ps, timeout=30)
+    code, out, _ = run_powershell(ps, timeout=30)
     if code != 0:
-        return [Finding("tools.win_signatures", GROUP, "Chữ ký số tiến trình ngoài Windows", "SKIP", f"Không kiểm được Authenticode: {err.strip()}")]
+        return [Finding("tools.win_signatures", GROUP, "Chữ ký số tiến trình ngoài Windows", "SKIP", f"Không kiểm được Authenticode (mã {code}).")]
 
     try:
         rows = json.loads(out) if out.strip() else []
@@ -388,7 +413,6 @@ def _check_apps_win(fast: bool) -> list[Finding]:
 
     unsigned = [f"{r.get('Path')} ({r.get('Status')})" for r in rows if r.get("Status") != "Valid"]
     if unsigned:
-        first_file = str(next((r.get("Path") for r in rows if r.get("Status") != "Valid" and r.get("Path")), "<đường_dẫn_file>"))
         findings_out = [Finding(
             id="tools.win_signatures",
             group=GROUP,
@@ -397,8 +421,8 @@ def _check_apps_win(fast: bool) -> list[Finding]:
             summary=f"Kiểm {len(rows)} tệp chạy ngoài C:\\Windows: có {len(unsigned)} tệp chưa ký hoặc sai chữ ký.",
             details=limit_list(unsigned, 25),
             why="Phần mềm chính thống trên Windows hầu hết đều có chữ ký số Authenticode; file chưa ký chạy ngầm (ngoài app open-source/dev) cần được xác minh kỹ.",
-            how_to_check="Lấy mã hash SHA-256 bằng lệnh bên dưới và tra trên VirusTotal.",
-            fix_cmds=[f'Get-FileHash "{first_file}" -Algorithm SHA256'],
+            how_to_check="Kiểm tra nguồn phát hành. Đối chiếu mã SHA-256 với bản do nhà phát hành công bố.",
+            fix_cmds=["Get-FileHash -LiteralPath (Read-Host 'Duong dan tep') -Algorithm SHA256"],
         )]
         return findings_out
     return [Finding("tools.win_signatures", GROUP, "Chữ ký số tiến trình ngoài Windows", "OK", f"Toàn bộ {len(rows)} tệp thực thi ngoài Windows đều có chữ ký số hợp lệ.")]
@@ -447,7 +471,7 @@ def _check_npm_global() -> list[Finding]:
             cmd = scripts.get(hook)
             if not cmd or not isinstance(cmd, str):
                 continue
-            entry = f"{name}@{ver} [{hook}]: {redact_text(cmd[:120])}"
+            entry = f"{name}@{ver} [{hook}]"
             lifecycle_pkgs.append(entry)
             if any(pat.search(cmd) for _, pat, _ in SUSPICIOUS_CMD_PATTERNS):
                 sus_scripts.append(entry)
@@ -474,100 +498,89 @@ def _check_npm_global() -> list[Finding]:
 
 
 def _sanitize_url_no_query(raw_url: str) -> str:
-    """Chỉ giữ scheme://host:port/path, bỏ query/userinfo để không bao giờ lộ token."""
+    """Chỉ giữ origin. Đường dẫn webhook cũng có thể chứa khoá."""
     try:
-        u = urllib.parse.urlparse(raw_url)
-        host = u.hostname or ""
-        port = f":{u.port}" if u.port else ""
-        return f"{u.scheme}://{host}{port}{u.path}"
+        u = urllib.parse.urlsplit(raw_url)
+        host = u.hostname
+        if not host or u.scheme not in {"http", "https", "ws", "wss"}:
+            return "<invalid-url>"
+        if ":" in host:
+            host = f"[{host}]"
+        port = f":{u.port}" if u.port is not None else ""
+        return f"{u.scheme}://{host}{port}"
     except ValueError:
         return "<invalid-url>"
 
 
 def _check_ai_mcp_and_hooks() -> list[Finding]:
-    """Rà cấu hình MCP & hooks AI — CHỈ lấy tên + command/URL (tuyệt đối KHÔNG đọc env/headers/token)."""
+    """Quét lệnh trong bộ nhớ. Báo cáo chỉ nêu tên, nguồn và loại kết nối."""
     items: list[str] = []
     suspicious: list[str] = []
-    blocked_files: list[str] = []
+    unchecked: list[str] = []
 
-    # 1. ~/.claude/settings.json (hooks)
-    claude_settings = HOME / ".claude" / "settings.json"
-    text, blocked = safe_read_text_status(claude_settings)
-    if blocked:
-        blocked_files.append(shorten_home(claude_settings))
-    if text:
-        try:
-            data = json.loads(text)
-            hooks = data.get("hooks") or {}
-            if isinstance(hooks, dict):
-                for event, entries in hooks.items():
-                    for ent in (entries if isinstance(entries, list) else []):
-                        for h in (ent.get("hooks") or [] if isinstance(ent, dict) else []):
-                            cmd = str(h.get("command") or "") if isinstance(h, dict) else ""
-                            if not cmd:
-                                continue
-                            row = f"[Claude Hook:{event}] {shorten_home(redact_text(cmd[:140]))}"
-                            items.append(row)
-                            if any(pat.search(cmd) for _, pat, _ in SUSPICIOUS_CMD_PATTERNS):
-                                suspicious.append(row)
-        except ValueError:
-            pass
+    def record(label: str, command: str) -> None:
+        items.append(label)
+        for rule, pattern, _ in SUSPICIOUS_CMD_PATTERNS:
+            if pattern.search(command):
+                suspicious.append(f"{label} ({rule})")
+                break
 
-    # 2. JSON MCP configs (~/.claude.json, ~/.cursor/mcp.json)
-    for label, path in (("Claude", HOME / ".claude.json"), ("Cursor", HOME / ".cursor" / "mcp.json")):
+    configs = (
+        ("Claude Hook", HOME / ".claude" / "settings.json", "hooks"),
+        ("Claude", HOME / ".claude.json", "mcpServers"),
+        ("Cursor", HOME / ".cursor" / "mcp.json", "mcpServers"),
+        ("Codex", HOME / ".codex" / "config.toml", "mcp_servers"),
+    )
+    for label, path, section in configs:
         raw, blocked = safe_read_text_status(path)
         if blocked:
-            blocked_files.append(shorten_home(path))
+            unchecked.append(shorten_home(path))
             continue
-        if not raw:
+        if raw is None:
             continue
         try:
-            data = json.loads(raw)
-        except ValueError:
-            continue
-        servers = data.get("mcpServers") or {}
-        if not isinstance(servers, dict):
-            continue
-        for sname, scfg in servers.items():
-            if not isinstance(scfg, dict):
-                continue
-            if scfg.get("url"):
-                target = _sanitize_url_no_query(str(scfg["url"]))
-            else:
-                cmd = str(scfg.get("command") or "")
-                args = " ".join(str(a) for a in (scfg.get("args") or []))
-                target = shorten_home(redact_text(f"{cmd} {args}".strip()[:140]))
-            row = f"[{label} MCP: {sname}] → {target}"
-            items.append(row)
-            if any(pat.search(target) for _, pat, _ in SUSPICIOUS_CMD_PATTERNS):
-                suspicious.append(row)
-
-    # 3. ~/.codex/config.toml (chỉ đọc [mcp_servers.*] command/args/url, bỏ qua env/headers)
-    codex_cfg = HOME / ".codex" / "config.toml"
-    if tomllib is not None:
-        raw, blocked = safe_read_text_status(codex_cfg)
-        if blocked:
-            blocked_files.append(shorten_home(codex_cfg))
-        elif raw:
-            try:
+            if path.suffix == ".toml":
+                if tomllib is None:
+                    unchecked.append(shorten_home(path))
+                    continue
                 data = tomllib.loads(raw)
-                servers = data.get("mcp_servers") or {}
-                if isinstance(servers, dict):
-                    for sname, scfg in servers.items():
-                        if not isinstance(scfg, dict):
-                            continue
-                        if scfg.get("url"):
-                            target = _sanitize_url_no_query(str(scfg["url"]))
-                        else:
-                            cmd = str(scfg.get("command") or "")
-                            args = " ".join(str(a) for a in (scfg.get("args") or []))
-                            target = shorten_home(redact_text(f"{cmd} {args}".strip()[:140]))
-                        items.append(f"[Codex MCP: {sname}] → {target}")
-            except Exception:
-                pass
+            else:
+                data = json.loads(raw)
+            entries = data.get(section, {}) if isinstance(data, dict) else None
+            if not isinstance(entries, dict):
+                raise ValueError(section)
+            for name, config in entries.items():
+                if section == "hooks":
+                    if not isinstance(config, list):
+                        raise ValueError(section)
+                    for entry in config:
+                        for hook in entry.get("hooks", []):
+                            if hook.get("command"):
+                                record(f"[Claude Hook] {name}", str(hook["command"]))
+                    continue
+                if not isinstance(config, dict):
+                    raise ValueError(section)
+                source = f"[{label} MCP] {name}"
+                if config.get("url"):
+                    items.append(f"{source} → {_sanitize_url_no_query(str(config['url']))}")
+                else:
+                    args = config.get("args") or []
+                    if not isinstance(args, list):
+                        raise ValueError(section)
+                    command = " ".join([str(config.get("command", "")), *map(str, args)])
+                    record(f"{source} · cục bộ", command)
+        except (AttributeError, TypeError, ValueError):
+            unchecked.append(shorten_home(path))
 
+    skipped = []
+    if unchecked:
+        skipped.append(Finding(
+            "tools.ai_mcp_incomplete", GROUP, "Cấu hình AI chưa kiểm tra được", "SKIP",
+            "Kiểm tra định dạng, dung lượng, quyền đọc và phiên bản Python hỗ trợ TOML.",
+            details=unchecked,
+        ))
     if suspicious:
-        return [Finding(
+        return skipped + [Finding(
             id="tools.ai_mcp",
             group=GROUP,
             title="Cấu hình AI MCP / Hook có lệnh đáng ngờ",
@@ -578,17 +591,17 @@ def _check_ai_mcp_and_hooks() -> list[Finding]:
             how_to_check="Kiểm tra lại các file cấu hình AI tương ứng và gỡ MCP/hook không rõ nguồn gốc.",
         )]
     if items:
-        return [Finding(
+        return skipped + [Finding(
             id="tools.ai_mcp",
             group=GROUP,
-            title="Kiểm kê MCP servers & AI Hooks (chỉ metadata, không đọc token)",
+            title="Kiểm kê MCP server và AI hook",
             severity="INFO",
             summary=f"Đang đăng ký {len(items)} MCP server / AI hook (không phát hiện mẫu lệnh độc hại).",
             details=limit_list(items, 25),
             how_to_check="Lướt nhanh xem mọi MCP server và hook đều là cái bạn chủ động cài.",
         )]
-    if blocked_files:
-        return [Finding("tools.ai_mcp", GROUP, "AI MCP & Hooks", "SKIP", f"Không có quyền đọc: {', '.join(blocked_files)} (chạy trực tiếp trong Terminal của bạn).")]
+    if skipped:
+        return skipped
     return [Finding("tools.ai_mcp", GROUP, "AI MCP & Hooks", "OK", "Không thấy cấu hình MCP/hook nào hoặc chưa cài.")]
 
 

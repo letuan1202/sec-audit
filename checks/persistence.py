@@ -15,7 +15,7 @@ from . import (
     IS_MAC,
     IS_WIN,
     limit_list,
-    redact_text,
+    safe_read_bytes_status,
     run_cmd,
     run_powershell,
     safe_exists,
@@ -69,7 +69,7 @@ def scan_text_for_suspicious_lines(text: str, source_label: str) -> list[tuple[s
             continue
         for label, pattern, sev in SUSPICIOUS_CMD_PATTERNS:
             if pattern.search(stripped):
-                hits.append((sev, f"{source_label}:{lineno} ({label}) → {redact_text(stripped[:160])}"))
+                hits.append((sev, f"{source_label}:{lineno} ({label})"))
                 break
     return hits
 
@@ -98,14 +98,19 @@ def _check_launch_items_mac() -> list[Finding]:
             if label.startswith("com.apple."):
                 continue
             try:
-                with plist_path.open("rb") as f:
-                    data = plistlib.load(f)
+                raw, blocked = safe_read_bytes_status(plist_path, max_bytes=1_048_576)
+                if blocked or raw is None:
+                    blocked_dirs.append(shorten_home(plist_path))
+                    continue
+                data = plistlib.loads(raw)
+                if not isinstance(data, dict):
+                    raise ValueError("plist")
             except Exception as exc:
                 suspicious.append(f"{shorten_home(plist_path)}: không đọc được plist ({type(exc).__name__})")
                 max_sev = max(max_sev, "WARN", key=lambda s: rank[s])
                 continue
 
-            prog = data.get("Program")
+            prog = str(data.get("Program") or "")
             prog_args = data.get("ProgramArguments") or []
             if not prog and isinstance(prog_args, list) and prog_args:
                 prog = str(prog_args[0])
@@ -117,7 +122,7 @@ def _check_launch_items_mac() -> list[Finding]:
                 run_flags.append("KeepAlive")
             flag_str = f" [{','.join(run_flags)}]" if run_flags else ""
 
-            row = f"{label}{flag_str} → {shorten_home(redact_text(full_cmd[:150]))} ({shorten_home(plist_path)})"
+            row = f"{shorten_home(plist_path)}{flag_str}"
             third_party.append(row)
 
             # Kiểm tra lệnh nguy hiểm
@@ -134,7 +139,7 @@ def _check_launch_items_mac() -> list[Finding]:
 
             # Kiểm tra file thực thi còn tồn tại không
             if prog and prog.startswith("/") and not safe_exists(Path(prog)):
-                missing_bin.append(f"{label} → thiếu tệp {prog} ({shorten_home(plist_path)})")
+                missing_bin.append(f"{shorten_home(plist_path)} → thiếu tệp thực thi")
 
     findings: list[Finding] = []
     if suspicious:
@@ -199,7 +204,7 @@ def _check_cron_and_shell_mac() -> list[Finding]:
                 title="Tác vụ hẹn giờ (crontab) đang kích hoạt",
                 severity=sev,
                 summary=f"Phát hiện {len(active_lines)} dòng cron đang chạy định kỳ" + (f" ({len(sus)} dòng đáng ngờ)." if sus else "."),
-                details=limit_list([redact_text(x) for x in active_lines], 20),
+                details=limit_list([detail for _, detail in sus], 20),
                 why="Mã độc hay cài cron job để tải lại payload hoặc gửi dữ liệu định kỳ ngay cả khi bạn đã tắt tiến trình.",
                 how_to_check="Chạy `crontab -l` để xem toàn bộ; nếu không phải lịch bạn tự đặt thì xoá bằng `crontab -e`.",
             ))
@@ -208,7 +213,7 @@ def _check_cron_and_shell_mac() -> list[Finding]:
     elif "no crontab" in err.lower():
         findings.append(Finding("persist.crontab", GROUP, "Tác vụ hẹn giờ (crontab)", "OK", "Không có crontab của user."))
     else:
-        findings.append(Finding("persist.crontab", GROUP, "Tác vụ hẹn giờ (crontab)", "SKIP", f"Không kiểm được crontab: {err.strip() or 'không có quyền'}"))
+        findings.append(Finding("persist.crontab", GROUP, "Tác vụ hẹn giờ (crontab)", "SKIP", f"Không kiểm được crontab (mã {code})."))
 
     # Shell startup files
     shell_hits: list[str] = []
@@ -241,13 +246,13 @@ def _check_cron_and_shell_mac() -> list[Finding]:
             why="Kẻ tấn công hay chèn lệnh ẩn vào `.zshrc` hoặc đặt `alias sudo=...` để đánh cắp mật khẩu máy mỗi khi bạn mở Terminal.",
             how_to_check="Mở đúng file và dòng được liệt kê để kiểm tra xem có phải lệnh bạn tự thêm không.",
         ))
-    elif shell_read == 0 and shell_blocked:
+    elif shell_blocked:
         findings.append(Finding(
             id="persist.shell_rc",
             group=GROUP,
             title="File khởi động shell (~/.zshrc, ~/.zprofile, ~/.bashrc…)",
             severity="SKIP",
-            summary=f"Không có quyền đọc: {', '.join(shell_blocked)} (chạy trực tiếp trong Terminal của bạn).",
+            summary=f"Đã đọc {shell_read} tệp. Chưa kiểm tra được {', '.join(shell_blocked)}.",
         ))
     else:
         findings.append(Finding(
@@ -289,14 +294,14 @@ def _check_persistence_win() -> list[Finding]:
       Userinit=[string]$wl.Userinit
     } | ConvertTo-Json -Depth 4 -Compress
     """
-    code, out, err = run_powershell(ps_reg, timeout=20)
-    if code != 0:
-        findings.append(Finding("persist.win_reg", GROUP, "Registry Run & Winlogon", "SKIP", f"Không đọc được Registry: {err.strip()}"))
+    code, out, _ = run_powershell(ps_reg, timeout=20)
+    try:
+        data = json.loads(out) if code == 0 and out.strip() else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or "Run" not in data:
+        findings.append(Finding("persist.win_reg", GROUP, "Registry Run & Winlogon", "SKIP", "Không đọc được dữ liệu Registry."))
     else:
-        try:
-            data = json.loads(out) if out.strip() else {}
-        except ValueError:
-            data = {}
         run_items = data.get("Run") or []
         if isinstance(run_items, dict):
             run_items = [run_items]
@@ -304,7 +309,7 @@ def _check_persistence_win() -> list[Finding]:
         all_reg: list[str] = []
         for it in run_items:
             val = str(it.get("Value") or "")
-            row = f"{it.get('Name')} ({it.get('Key')}) → {redact_text(val[:160])}"
+            row = f"{it.get('Name')} ({it.get('Key')})"
             all_reg.append(row)
             if any(pat.search(val) for _, pat, _ in SUSPICIOUS_CMD_PATTERNS):
                 sus_reg.append(row)
@@ -312,9 +317,9 @@ def _check_persistence_win() -> list[Finding]:
         shell_val = str(data.get("Shell") or "").strip()
         userinit_val = str(data.get("Userinit") or "").strip()
         if shell_val and shell_val.lower() != "explorer.exe":
-            sus_reg.append(f"[CRITICAL Winlogon Shell bị đổi] Shell = {shell_val}")
+            sus_reg.append("Winlogon Shell bị đổi")
         if userinit_val and "userinit.exe" not in userinit_val.lower():
-            sus_reg.append(f"[CRITICAL Winlogon Userinit bị đổi] Userinit = {userinit_val}")
+            sus_reg.append("Winlogon Userinit bị đổi")
 
         if sus_reg:
             findings.append(Finding(
@@ -352,12 +357,15 @@ def _check_persistence_win() -> list[Finding]:
     }
     [PSCustomObject]@{ Tasks=$tasks; Wmi=$wmi } | ConvertTo-Json -Depth 4 -Compress
     """
-    code, out, err = run_powershell(ps_tasks, timeout=25)
+    code, out, _ = run_powershell(ps_tasks, timeout=25)
     if code == 0 and out.strip():
         try:
             data = json.loads(out)
         except ValueError:
-            data = {}
+            data = None
+        if not isinstance(data, dict) or "Tasks" not in data or "Wmi" not in data:
+            findings.append(Finding("persist.win_tasks", GROUP, "Scheduled Tasks và WMI", "SKIP", "Thiếu dữ liệu tác vụ hoặc WMI."))
+            return findings
         tasks = data.get("Tasks") or []
         if isinstance(tasks, dict):
             tasks = [tasks]
@@ -369,7 +377,7 @@ def _check_persistence_win() -> list[Finding]:
         all_tasks: list[str] = []
         for t in tasks:
             act = str(t.get("Action") or "")
-            row = f"{t.get('Path')}{t.get('Name')} → {redact_text(act[:160])}"
+            row = f"{t.get('Path')}{t.get('Name')}"
             all_tasks.append(row)
             if any(pat.search(act) for _, pat, _ in SUSPICIOUS_CMD_PATTERNS):
                 sus_tasks.append(row)
@@ -419,11 +427,14 @@ def _check_persistence_win() -> list[Finding]:
                 details=limit_list(custom_wmi, 15),
                 why="Người dùng thông thường gần như không bao giờ dùng WMI Event Subscription — đây là kỹ thuật ẩn backdoor không cần file (fileless persistence).",
                 how_to_check="Kiểm tra chi tiết Consumer bằng lệnh PowerShell bên dưới hoặc mở Microsoft Sysinternals Autoruns.",
-                fix_cmds=["Get-CimInstance -Namespace root\\subscription -ClassName __EventConsumer | Format-List *"],
+                fix_cmds=["Get-CimInstance -Namespace root\\subscription -ClassName __EventConsumer | Select-Object Name"],
             ))
         else:
             note = f" (chỉ có {builtin_wmi_count} mục SCM Event Log mặc định của Windows)." if builtin_wmi_count else "."
             findings.append(Finding("persist.win_wmi", GROUP, "WMI Event Subscriptions", "OK", f"Không có WMI Event Subscription lạ{note}"))
+
+    else:
+        findings.append(Finding("persist.win_tasks", GROUP, "Scheduled Tasks và WMI", "SKIP", "Không đọc được dữ liệu tác vụ và WMI."))
 
     return findings
 
@@ -506,10 +517,8 @@ def _check_hosts_and_authorized_keys() -> list[Finding]:
                 s = line.strip()
                 if not s or s.startswith("#"):
                     continue
-                tokens = s.split()
-                key_type = tokens[0] if tokens else "unknown"
-                comment = tokens[2] if len(tokens) >= 3 else "(không có comment)"
-                keys.append(f"dòng {lineno}: {key_type} — {comment}")
+                kind = re.search(r"(?:^|\s)((?:ssh-|ecdsa-|sk-)[a-zA-Z0-9@.-]{1,64})\s", s)
+                keys.append(f"Dòng {lineno} · {kind[1] if kind else 'Chưa rõ loại khoá'}")
             if keys:
                 findings.append(Finding(
                     id="persist.ssh_authorized_keys",

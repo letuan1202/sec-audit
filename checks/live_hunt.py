@@ -6,9 +6,9 @@ import json
 import os
 import re
 from collections import defaultdict
-from pathlib import Path, PureWindowsPath
+from pathlib import PureWindowsPath
 
-from . import Finding, HOME, IS_MAC, IS_WIN, limit_list, redact_text, run_cmd, run_powershell, shorten_home
+from . import Finding, HOME, IS_MAC, IS_WIN, limit_list, run_cmd, run_powershell
 
 GROUP = "live"
 
@@ -88,9 +88,9 @@ def classify_process_command(cmd: str, exe_path: str = "", is_windows: bool = Fa
 
 
 def _check_processes_mac() -> list[Finding]:
-    code, out, err = run_cmd(["ps", "-axo", "pid=,ppid=,pcpu=,user=,command="], timeout=10)
+    code, out, _ = run_cmd(["ps", "-axo", "pid=,ppid=,pcpu=,user=,command="], timeout=10)
     if code != 0:
-        return [Finding("live.procs", GROUP, "Tiến trình đang chạy", "SKIP", f"Không chạy được ps: {err.strip()}")]
+        return [Finding("live.procs", GROUP, "Tiến trình đang chạy", "SKIP", f"Không chạy được ps (mã {code}).")]
 
     my_pid = os.getpid()
     suspicious: list[str] = []
@@ -114,16 +114,18 @@ def _check_processes_mac() -> list[Finding]:
 
         hits = classify_process_command(cmd, is_windows=False)
         for sev, reason in hits:
-            entry = f"[PID {pid} | {user}] ({reason}) {shorten_home(redact_text(cmd[:220]))}"
+            # Chỉ dùng argv để phân loại trong bộ nhớ, kể cả khi bật --verbose.
+            entry = f"[PID {pid} | {user}] {reason}"
             if reason == "công cụ điều khiển máy từ xa":
-                remote_tools.append(entry)
+                tool = REMOTE_ACCESS_RE.search(cmd)
+                remote_tools.append(f"{entry} ({tool.group(1)})" if tool else entry)
             else:
                 suspicious.append(entry)
                 if rank[sev] > rank[max_sev]:
                     max_sev = sev
 
         if cpu >= 85.0:
-            high_cpu.append(f"[PID {pid} | {cpu:.1f}% CPU | {user}] {shorten_home(redact_text(cmd[:180]))}")
+            high_cpu.append(f"[PID {pid} | {cpu:.1f}% CPU | {user}]")
 
     findings: list[Finding] = []
     if suspicious:
@@ -185,9 +187,9 @@ def _check_processes_win() -> list[Finding]:
         "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,ExecutablePath,CommandLine | "
         "ConvertTo-Json -Depth 3 -Compress"
     )
-    code, out, err = run_powershell(ps, timeout=25)
+    code, out, _ = run_powershell(ps, timeout=25)
     if code != 0:
-        return [Finding("live.procs", GROUP, "Tiến trình đang chạy", "SKIP", f"Không đọc được tiến trình Windows: {err.strip()}")]
+        return [Finding("live.procs", GROUP, "Tiến trình đang chạy", "SKIP", f"Không đọc được tiến trình Windows (mã {code}).")]
 
     try:
         rows = json.loads(out) if out.strip() else []
@@ -211,7 +213,7 @@ def _check_processes_win() -> list[Finding]:
         cmd = str(row.get("CommandLine") or exe or name)
         hits = classify_process_command(cmd, exe_path=exe, is_windows=True)
         for sev, reason in hits:
-            entry = f"[PID {pid} | {name}] ({reason}) {redact_text(cmd[:220])}"
+            entry = f"[PID {pid} | {name}] {reason}"
             if reason == "công cụ điều khiển máy từ xa":
                 remote_tools.append(entry)
             else:
@@ -287,9 +289,9 @@ def _check_network_mac() -> list[Finding]:
     findings: list[Finding] = []
 
     # 1. Cổng đang LISTEN
-    code, out, err = run_cmd(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout=12)
+    code, out, _ = run_cmd(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], timeout=12)
     if code != 0 and not out.strip():
-        findings.append(Finding("live.listen", GROUP, "Cổng TCP đang mở (LISTEN)", "SKIP", f"Không chạy được lsof: {err.strip()}"))
+        findings.append(Finding("live.listen", GROUP, "Cổng TCP đang mở (LISTEN)", "SKIP", f"Không chạy được lsof (mã {code})."))
     else:
         exposed: list[str] = []
         local_only: list[str] = []
@@ -337,7 +339,7 @@ def _check_network_mac() -> list[Finding]:
             ))
 
     # 2. Kết nối ESTABLISHED ra ngoài
-    code, out, err = run_cmd(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED"], timeout=12)
+    code, out, _ = run_cmd(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED"], timeout=12)
     if code == 0 or out.strip():
         suspicious_conns: list[str] = []
         by_proc: dict[str, set[str]] = defaultdict(set)
@@ -392,9 +394,9 @@ def _check_network_win() -> list[Finding]:
         "@{N='Proc';E={$k=[string]$_.OwningProcess; if($p.ContainsKey($k)){$p[$k]}else{'unknown'}}} | "
         "ConvertTo-Json -Depth 3 -Compress"
     )
-    code, out, err = run_powershell(ps, timeout=20)
+    code, out, _ = run_powershell(ps, timeout=20)
     if code != 0:
-        return [Finding("live.network", GROUP, "Kết nối & cổng mạng Windows", "SKIP", f"Không đọc được Get-NetTCPConnection: {err.strip()}")]
+        return [Finding("live.network", GROUP, "Kết nối & cổng mạng Windows", "SKIP", f"Không đọc được Get-NetTCPConnection (mã {code}).")]
 
     try:
         rows = json.loads(out) if out.strip() else []
